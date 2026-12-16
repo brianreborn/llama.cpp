@@ -3855,7 +3855,12 @@ private:
 
             generating.push_back(&slot);
 
-            if (spec) {
+            if (spec && slot.prompt.tokens.has_media()) {
+                // draft-mtp strips media placeholders via get_text_tokens() and then
+                // waits on nextn state the image batch never produced, so generation
+                // stays at 0 tokens. Sample the target directly.
+                SLT_DBG(slot, "%s", "skip speculative draft: prompt contains media\n");
+            } else if (spec) {
                 common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
 
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
@@ -4835,7 +4840,7 @@ private:
                 // prompt evaluated for next-token prediction
                 slot.state = SLOT_STATE_GENERATING;
 
-                if (slot.can_speculate()) {
+                if (slot.can_speculate() && !slot.prompt.tokens.has_media()) {
                     common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
                 }
             } else if (slot.state != SLOT_STATE_GENERATING) {

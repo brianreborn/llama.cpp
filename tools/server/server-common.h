@@ -252,6 +252,9 @@ public:
 
     llama_tokens get_text_tokens() const;
 
+    // true when the prompt holds an image or audio chunk (LLAMA_TOKEN_NULL)
+    bool has_media() const;
+
     std::vector<char> serialize() const;
     static server_tokens deserialize(const llama_tokens & packed, bool has_mtmd);
 
