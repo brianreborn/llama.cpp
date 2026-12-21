@@ -913,6 +913,16 @@ void * llama_mmap::addr() const { return pimpl->addr; }
 
 void llama_mmap::unmap_fragment(size_t first, size_t last) { pimpl->unmap_fragment(first, last); }
 
+void llama_mmap::unmap_unused(const ranges & used) {
+#if defined(_POSIX_MAPPED_FILES) || defined(_WIN32)
+    for (const auto & gap : ranges_complement(used, size())) {
+        pimpl->unmap_fragment(gap.first, gap.second);
+    }
+#else
+    GGML_UNUSED(used);
+#endif
+}
+
 #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)
 const bool llama_mmap::SUPPORTED  = true;
 #else

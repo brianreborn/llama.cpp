@@ -210,6 +210,9 @@ public:
     server_tokens(mtmd::input_chunks & mtmd_chunks, bool has_mtmd);
     server_tokens(const llama_tokens & tokens, bool has_mtmd);
 
+    // true when the prompt holds an image or audio chunk (LLAMA_TOKEN_NULL)
+    bool has_media() const;
+
     // for debugging
     std::string str() const;
 
