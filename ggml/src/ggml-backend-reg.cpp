@@ -95,7 +95,7 @@
 #endif
 
 #ifdef GGML_USE_SM11
-#include "ggml-sm11.h"
+#include "ggml-sm11/ggml-sm11.h"
 #endif
 
 namespace fs = std::filesystem;

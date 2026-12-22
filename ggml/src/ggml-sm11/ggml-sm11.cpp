@@ -12,9 +12,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <sched.h>
 #include <string>
+#include <vector>
+#include <sys/mman.h>
 #include <time.h>
+#include <unistd.h>
 
 namespace {
 
@@ -205,7 +209,49 @@ struct sm11_context {
         return true;
     }
 
+    CUdeviceptr scratch = 0;
+    size_t scratch_cap = 0;
+    size_t scratch_used = 0;
+
+    void scratch_reset() { scratch_used = 0; }
+
+    bool ensure_scratch() {
+        if (scratch) return true;
+        size_t free_b = 0, total_b = 0;
+        if (cu.cuMemGetInfo(&free_b, &total_b) != CUDA_SUCCESS) return false;
+        size_t want = free_b > (32u << 20) ? free_b - (16u << 20) : free_b / 2;
+        if (want > (128u << 20)) want = 128u << 20;
+        while (want >= (4u << 20)) {
+            if (cu.cuMemAlloc(&scratch, want) == CUDA_SUCCESS) {
+                scratch_cap = want;
+                fprintf(stderr, "ggml-sm11: VRAM scratch %zu MiB of %zu MiB\n",
+                        want >> 20, total_b >> 20);
+                return true;
+            }
+            want /= 2;
+        }
+        return false;
+    }
+
+    CUdeviceptr stage_in(const void * host, size_t nbytes) {
+        if (!ensure_scratch()) return 0;
+        size_t align = (scratch_used + 255u) & ~size_t{255};
+        if (nbytes && align + nbytes > scratch_cap) return 0;
+        if (nbytes && cu.cuMemcpyHtoD(scratch + align, host, nbytes) != CUDA_SUCCESS) return 0;
+        scratch_used = align + nbytes;
+        return scratch + align;
+    }
+
+    CUdeviceptr stage_out(size_t nbytes) {
+        if (!ensure_scratch()) return 0;
+        size_t align = (scratch_used + 255u) & ~size_t{255};
+        if (align + nbytes > scratch_cap) return 0;
+        scratch_used = align + nbytes;
+        return scratch + align;
+    }
+
     ~sm11_context() {
+        if (scratch && cu.cuMemFree) cu.cuMemFree(scratch);
         if (fev && cu.cuEventDestroy) cu.cuEventDestroy(fev);
         if (mod && cu.cuModuleUnload) cu.cuModuleUnload(mod);
         if (ctx && cu.cuCtxDestroy) cu.cuCtxDestroy(ctx);
@@ -222,10 +268,9 @@ struct sm11_context {
         CUresult r;
         while ((r = cu.cuEventQuery(fev)) == CUDA_ERROR_NOT_READY) {
             if (sm11_time_ms() >= deadline) {
-                fprintf(stderr, "ggml-sm11: event fence timed out after %.0f ms; disabling GPU path\n",
+                fprintf(stderr, "ggml-sm11: event fence timed out after %.0f ms; falling back to cuCtxSynchronize\n",
                         SM11_FENCE_TIMEOUT_MS);
-                ready = false;
-                return false;
+                return cu.cuCtxSynchronize() == CUDA_SUCCESS;
             }
             sched_yield();
         }
@@ -249,11 +294,19 @@ struct sm11_context {
 private:
     static std::string load_ptx() {
         const char * env_ptx = getenv("SM11_PTX");
+        Dl_info so;
+        std::string beside;
+        if (dladdr(reinterpret_cast<const void *>(&ggml_backend_sm11_reg), &so) && so.dli_fname) {
+            beside = so.dli_fname;
+            auto slash = beside.find_last_of('/');
+            if (slash != std::string::npos) beside.resize(slash + 1);
+            beside += "kernels_sm11.ptx";
+        }
         const char * candidates[] = {
             env_ptx,
+            beside.empty() ? nullptr : beside.c_str(),
             "kernels_sm11.ptx",
             "ggml/src/ggml-sm11/kernels_sm11.ptx",
-            "/usr/home/green/repos/llama.cpp/ggml/src/ggml-sm11/kernels_sm11.ptx",
         };
         for (const char * p : candidates) {
             if (!p || !*p) continue;
@@ -276,61 +329,63 @@ private:
 
 struct sm11_buffer_ctx {
     sm11_context * sctx = nullptr;
-    CUdeviceptr    ptr  = 0;
+    void *         host = nullptr; // DRAM, or a vnode-backed MAP_SHARED file
     size_t         size = 0;
+    bool           owned = false;
+    bool           vnode = false;
+    int            fd = -1;
 };
 
 static void sm11_buffer_free(ggml_backend_buffer_t buffer) {
     auto * bctx = static_cast<sm11_buffer_ctx *>(buffer->context);
-    if (bctx && bctx->sctx && bctx->ptr) {
-        bctx->sctx->cu.cuMemFree(bctx->ptr);
+    if (bctx && bctx->owned && bctx->host) {
+        if (bctx->vnode) {
+            munmap(bctx->host, bctx->size);
+            if (bctx->fd >= 0) close(bctx->fd);
+        } else {
+            free(bctx->host);
+        }
     }
     delete bctx;
 }
 
 static void * sm11_buffer_get_base(ggml_backend_buffer_t buffer) {
     auto * bctx = static_cast<sm11_buffer_ctx *>(buffer->context);
-    return bctx ? reinterpret_cast<void *>(bctx->ptr) : nullptr;
+    return bctx ? bctx->host : nullptr;
 }
 
 static void sm11_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
-    auto * bctx = static_cast<sm11_buffer_ctx *>(buffer->context);
-    if (!bctx || !bctx->sctx || !bctx->sctx->ready) return;
-    CUdeviceptr dst = reinterpret_cast<CUdeviceptr>(tensor->data) + offset;
-    bctx->sctx->cu.cuMemsetD8(dst, value, size);
+    (void) buffer;
+    if (!tensor->data || !size) return;
+    memset(static_cast<char *>(tensor->data) + offset, value, size);
 }
 
 static void sm11_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
-    auto * bctx = static_cast<sm11_buffer_ctx *>(buffer->context);
-    if (!bctx || !bctx->sctx || !bctx->sctx->ready) return;
-    CUdeviceptr dst = reinterpret_cast<CUdeviceptr>(tensor->data) + offset;
-    bctx->sctx->cu.cuMemcpyHtoD(dst, data, size);
+    (void) buffer;
+    if (!tensor->data || !data || !size) return;
+    memcpy(static_cast<char *>(tensor->data) + offset, data, size);
 }
 
 static void sm11_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
-    auto * bctx = static_cast<sm11_buffer_ctx *>(buffer->context);
-    if (!bctx || !bctx->sctx || !bctx->sctx->ready) return;
-    bctx->sctx->fence();
-    CUdeviceptr src = reinterpret_cast<CUdeviceptr>(tensor->data) + offset;
-    bctx->sctx->cu.cuMemcpyDtoH(data, src, size);
+    (void) buffer;
+    if (!tensor->data || !data || !size) return;
+    memcpy(data, static_cast<const char *>(tensor->data) + offset, size);
 }
 
 static bool sm11_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
-    auto * bctx = static_cast<sm11_buffer_ctx *>(buffer->context);
-    if (!bctx || !bctx->sctx || !bctx->sctx->ready) return false;
-    if (src->buffer && src->buffer->buft == buffer->buft) {
-        size_t nbytes = ggml_nbytes(src);
-        CUdeviceptr s = reinterpret_cast<CUdeviceptr>(src->data);
-        CUdeviceptr d = reinterpret_cast<CUdeviceptr>(dst->data);
-        return bctx->sctx->cu.cuMemcpyDtoD(d, s, nbytes) == CUDA_SUCCESS;
+    (void) buffer;
+    if (!src->data || !dst->data) return false;
+    if (src->buffer && src->buffer->buft == dst->buffer->buft) {
+        memcpy(dst->data, src->data, ggml_nbytes(src));
+        return true;
     }
     return false;
 }
 
 static void sm11_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     auto * bctx = static_cast<sm11_buffer_ctx *>(buffer->context);
-    if (!bctx || !bctx->sctx || !bctx->sctx->ready || !bctx->ptr) return;
-    bctx->sctx->cu.cuMemsetD8(bctx->ptr, value, bctx->size);
+    if (!bctx || !bctx->host || !bctx->size) return;
+    memset(bctx->host, value, bctx->size);
 }
 
 static struct ggml_backend_buffer_i g_sm11_buffer_i = {
@@ -351,14 +406,49 @@ static const char * sm11_buft_get_name(ggml_backend_buffer_type_t) {
     return "SM11";
 }
 
+static void * sm11_host_alloc(size_t size, bool * vnode, int * fd) {
+    *vnode = false;
+    *fd = -1;
+    if (size == 0) return nullptr;
+    // Weights that do not fit in the 255 MiB G84 window live in a vnode.
+    // The kernel pages that file against DRAM. The VRAM scratch then pages
+    // the active tile against DRAM.
+    const char * dir = getenv("SM11_PAGE_DIR");
+    bool use_vnode = dir || size >= (32u << 20);
+    if (use_vnode) {
+        char path[512];
+        if (dir && *dir) {
+            snprintf(path, sizeof(path), "%s/sm11-page-XXXXXX", dir);
+        } else {
+            snprintf(path, sizeof(path), "/tmp/sm11-page-XXXXXX");
+        }
+        int f = mkstemp(path);
+        if (f >= 0) {
+            unlink(path);
+            if (ftruncate(f, static_cast<off_t>(size)) == 0) {
+                void * p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, f, 0);
+                if (p != MAP_FAILED) {
+                    *vnode = true;
+                    *fd = f;
+                    return p;
+                }
+            }
+            close(f);
+        }
+    }
+    void * p = nullptr;
+    if (posix_memalign(&p, 256, size) != 0) return nullptr;
+    return p;
+}
+
 static ggml_backend_buffer_t sm11_buft_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
     auto * sctx = static_cast<sm11_context *>(buft->context);
-    if (!sctx || !sctx->ready) return nullptr;
-    CUdeviceptr ptr = 0;
-    if (size > 0 && sctx->cu.cuMemAlloc(&ptr, size) != CUDA_SUCCESS) {
-        return nullptr;
-    }
-    auto * bctx = new sm11_buffer_ctx{sctx, ptr, size};
+    if (!sctx || !sctx->init_device(0)) return nullptr;
+    bool vnode = false;
+    int fd = -1;
+    void * host = size ? sm11_host_alloc(size, &vnode, &fd) : nullptr;
+    if (size && !host) return nullptr;
+    auto * bctx = new sm11_buffer_ctx{sctx, host, size, true, vnode, fd};
     return ggml_backend_buffer_init(buft, g_sm11_buffer_i, bctx, size);
 }
 
@@ -368,12 +458,9 @@ static size_t sm11_buft_get_alignment(ggml_backend_buffer_type_t) {
 
 static size_t sm11_buft_get_max_size(ggml_backend_buffer_type_t buft) {
     auto * sctx = static_cast<sm11_context *>(buft->context);
-    if (!sctx || !sctx->ready) return 0;
-    size_t free_b = 0, total_b = 0;
-    if (sctx->cu.cuMemGetInfo(&free_b, &total_b) == CUDA_SUCCESS) {
-        return total_b;
-    }
-    return 256ULL * 1024 * 1024;
+    if (!sctx || !sctx->init_device(0)) return 0;
+    // Logical buffer is DRAM/vnode, not the 255 MiB VRAM window.
+    return 64ull << 30;
 }
 
 static struct ggml_backend_buffer_type_i g_sm11_buft_i = {
@@ -576,15 +663,119 @@ static void sm11_backend_synchronize(ggml_backend_t backend) {
     if (sctx) sctx->fence();
 }
 
+static size_t sm11_row_bytes(ggml_type type, unsigned k) {
+    if (type == GGML_TYPE_F32) return (size_t) k * sizeof(float);
+    if (type == GGML_TYPE_Q4_0) return (size_t) (k / 32) * 18;
+    if (type == GGML_TYPE_Q8_0) return (size_t) (k / 32) * 34;
+    return 0;
+}
+
+static bool sm11_mul_mat_paged(sm11_context * sctx, ggml_tensor * node) {
+    const ggml_tensor * w = node->src[0];
+    const ggml_tensor * x = node->src[1];
+    unsigned k = static_cast<unsigned>(w->ne[0]);
+    unsigned m = static_cast<unsigned>(w->ne[1]);
+    unsigned n = static_cast<unsigned>(x->ne[1]);
+    size_t rb = sm11_row_bytes(w->type, k);
+    if (!rb || !node->data || !w->data || !x->data) return false;
+    size_t x_bytes = (size_t) n * k * sizeof(float);
+    size_t y_bytes = (size_t) n * m * sizeof(float);
+    size_t w_bytes = rb * m;
+    if (!sctx->ensure_scratch()) return false;
+
+    auto launch_tile = [&](unsigned row0, unsigned rows, CUdeviceptr dw, CUdeviceptr dx, CUdeviceptr dy) -> bool {
+        unsigned mt = rows;
+        void * args[] = { &dy, &dw, &dx, &k, &mt, &n };
+        CUfunction fn = (w->type == GGML_TYPE_F32)  ? sctx->k.mul_mat_f32 :
+                        (w->type == GGML_TYPE_Q4_0) ? sctx->k.mul_mat_q4_0 :
+                                                      sctx->k.mul_mat_q8_0;
+        return sctx->launch(fn, rows, n, 128, args);
+    };
+
+    if (w_bytes + x_bytes + y_bytes <= sctx->scratch_cap) {
+        sctx->scratch_reset();
+        CUdeviceptr dw = sctx->stage_in(w->data, w_bytes);
+        CUdeviceptr dx = sctx->stage_in(x->data, x_bytes);
+        CUdeviceptr dy = sctx->stage_out(y_bytes);
+        if (!dw || !dx || !dy) return false;
+        if (!launch_tile(0, m, dw, dx, dy)) return false;
+        if (!sctx->fence()) return false;
+        return sctx->cu.cuMemcpyDtoH(node->data, dy, y_bytes) == CUDA_SUCCESS;
+    }
+
+    // Page weight rows through the scratch. X stays staged. Y tiles are packed
+    // by the kernel as [n, rows] and scattered back into host [n, m].
+    if (x_bytes + rb + (size_t) n * sizeof(float) > sctx->scratch_cap) return false;
+    sctx->scratch_reset();
+    CUdeviceptr dx = sctx->stage_in(x->data, x_bytes);
+    if (!dx) return false;
+    size_t x_mark = sctx->scratch_used;
+    std::vector<float> tile;
+    auto * yhost = static_cast<float *>(node->data);
+    auto * whost = static_cast<const char *>(w->data);
+    unsigned row = 0;
+    while (row < m) {
+        size_t room = sctx->scratch_cap - x_mark;
+        unsigned rows = static_cast<unsigned>(room / (rb + (size_t) n * sizeof(float)));
+        if (rows == 0) return false;
+        if (rows > m - row) rows = m - row;
+        sctx->scratch_used = x_mark;
+        CUdeviceptr dw = sctx->stage_in(whost + (size_t) row * rb, rb * rows);
+        CUdeviceptr dy = sctx->stage_out((size_t) rows * n * sizeof(float));
+        if (!dw || !dy) return false;
+        if (!launch_tile(row, rows, dw, dx, dy)) return false;
+        if (!sctx->fence()) return false;
+        tile.resize((size_t) rows * n);
+        if (sctx->cu.cuMemcpyDtoH(tile.data(), dy, tile.size() * sizeof(float)) != CUDA_SUCCESS) return false;
+        for (unsigned b = 0; b < n; ++b) {
+            memcpy(yhost + (size_t) b * m + row, tile.data() + (size_t) b * rows, rows * sizeof(float));
+        }
+        row += rows;
+    }
+    return true;
+}
+
+static bool sm11_stage_and_dispatch(sm11_context * sctx, ggml_tensor * node) {
+    if (node->op == GGML_OP_MUL_MAT) return sm11_mul_mat_paged(sctx, node);
+    if (node->op == GGML_OP_NONE || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_VIEW ||
+        node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE) {
+        return true;
+    }
+    if (!sm11_supports_op_impl(node)) return false;
+    size_t need = ggml_nbytes(node);
+    for (int i = 0; i < GGML_MAX_SRC && node->src[i]; ++i) need += ggml_nbytes(node->src[i]);
+    if (!sctx->ensure_scratch() || need > sctx->scratch_cap) return false;
+    sctx->scratch_reset();
+    ggml_tensor local = *node;
+    ggml_tensor src_local[GGML_MAX_SRC];
+    for (int i = 0; i < GGML_MAX_SRC; ++i) {
+        if (!node->src[i]) { local.src[i] = nullptr; continue; }
+        src_local[i] = *node->src[i];
+        size_t nb = ggml_nbytes(node->src[i]);
+        CUdeviceptr d = nb ? sctx->stage_in(node->src[i]->data, nb) : 0;
+        if (nb && !d) return false;
+        src_local[i].data = reinterpret_cast<void *>(d);
+        local.src[i] = &src_local[i];
+    }
+    size_t nb_dst = ggml_nbytes(node);
+    CUdeviceptr dst = nb_dst ? sctx->stage_out(nb_dst) : 0;
+    if (nb_dst && !dst) return false;
+    local.data = reinterpret_cast<void *>(dst);
+    if (!sm11_dispatch_node(sctx, &local)) return false;
+    if (!sctx->fence()) return false;
+    if (nb_dst && sctx->cu.cuMemcpyDtoH(node->data, dst, nb_dst) != CUDA_SUCCESS) return false;
+    return true;
+}
+
 static enum ggml_status sm11_backend_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     auto * sctx = static_cast<sm11_context *>(backend->context);
     if (!sctx || !sctx->ready) return GGML_STATUS_FAILED;
     for (int i = 0; i < cgraph->n_nodes; ++i) {
-        if (!sm11_dispatch_node(sctx, cgraph->nodes[i])) {
+        if (!sm11_stage_and_dispatch(sctx, cgraph->nodes[i])) {
             return GGML_STATUS_FAILED;
         }
     }
-    return sctx->fence() ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+    return GGML_STATUS_SUCCESS;
 }
 
 static struct ggml_backend_i g_sm11_backend_i = {
@@ -646,6 +837,16 @@ static void sm11_dev_get_props(ggml_backend_dev_t dev, ggml_backend_dev_props * 
     props->caps        = { false, false, false, false, false };
 }
 
+
+static ggml_backend_buffer_t sm11_dev_buffer_from_host_ptr(ggml_backend_dev_t dev, void * ptr, size_t size, size_t max_tensor_size) {
+    (void) max_tensor_size;
+    auto * sctx = static_cast<sm11_context *>(dev->context);
+    if (!sctx || !ptr || !sctx->init_device(0)) return nullptr;
+    auto * bctx = new sm11_buffer_ctx{sctx, ptr, size, false, false, -1};
+    g_sm11_buft.device = dev;
+    return ggml_backend_buffer_init(&g_sm11_buft, g_sm11_buffer_i, bctx, size);
+}
+
 static ggml_backend_t sm11_dev_init_backend(ggml_backend_dev_t dev, const char *) {
     if (!g_sctx.init_device(0)) return nullptr;
     auto * backend = new ggml_backend;
@@ -678,10 +879,10 @@ static struct ggml_backend_device_i g_sm11_dev_i = {
     /* .init_backend         = */ sm11_dev_init_backend,
     /* .get_buffer_type      = */ sm11_dev_get_buffer_type,
     /* .get_host_buffer_type = */ nullptr,
-    /* .buffer_from_host_ptr = */ nullptr,
+    /* .buffer_from_host_ptr = */ sm11_dev_buffer_from_host_ptr,
     /* .supports_op          = */ sm11_dev_supports_op,
     /* .supports_buft        = */ sm11_dev_supports_buft,
-    /* .offload_op           = */ nullptr,
+    /* .offload_op           = */ sm11_dev_supports_op,
     /* .event_new            = */ nullptr,
     /* .event_free           = */ nullptr,
     /* .event_synchronize    = */ nullptr,
