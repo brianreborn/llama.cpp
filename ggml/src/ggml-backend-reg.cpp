@@ -94,6 +94,10 @@
 #include "ggml-et.h"
 #endif
 
+#ifdef GGML_USE_SM11
+#include "ggml-sm11.h"
+#endif
+
 namespace fs = std::filesystem;
 
 static std::string path_str(const fs::path & path) {
@@ -174,6 +178,9 @@ struct ggml_backend_registry {
 #endif
 #ifdef GGML_USE_ET
         register_backend(ggml_backend_et_reg());
+#endif
+#ifdef GGML_USE_SM11
+        register_backend(ggml_backend_sm11_reg());
 #endif
 #ifdef GGML_USE_CPU
         register_backend(ggml_backend_cpu_reg());
