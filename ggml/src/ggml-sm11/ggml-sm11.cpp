@@ -69,6 +69,7 @@ struct cuda_driver_api {
     bool load_library() {
         if (handle) return true;
         const char * env_lib = getenv("SM11_LIBCUDA");
+        // Try a few common paths for libcuda
         const char * candidates[] = {
             env_lib,
             "libcuda.so.1",
@@ -77,6 +78,7 @@ struct cuda_driver_api {
             "/usr/local/lib/libcuda.so",
             "/compat/linux/usr/lib/libcuda.so.1",
             "/compat/linux/usr/lib/libcuda.so",
+            "/usr/lib/libcuda.so.1",
         };
         for (const char * path : candidates) {
             if (!path || !*path) continue;
