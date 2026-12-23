@@ -1,0 +1,53 @@
+# ggml-sm11 (G84 / CUDA 6.5 PTX)
+
+Driver-API backend for GeForce 8/9 (`sm_11`): loads `kernels_sm11.ptx` (+ `kernels_sm11_quant.ptx` when installed) via `cuModuleLoadDataEx`, no `nvcc` at link time.
+
+## Build
+
+CMake: `-DGGML_SM11=ON`. The backend links only `${CMAKE_DL_LIBS}` — **not** `-lcuda` / `-lcudart`. That is intentional for the familia bootstrap (`GPU=sm11`, `FAMILIA_BACKEND=sm11`).
+
+## Runtime: `libcuda` and **nv-sglrun** (FreeBSD)
+
+On **FreeBSD** with the native NVIDIA 340.x stack, `libcuda.so.1` is typically a **Linux compat** driver consumer. Whether you **link** CUDA at build time (full `GGML_CUDA`) or **dlopen** it at runtime (ggml-sm11), the **process usually must run under the Linuxulator shim**:
+
+```sh
+# Explicit (recommended in production / graph serve)
+export SM11_LIBCUDA=/usr/local/lib/libcuda.so.1   # or path from backend.sh
+export SM11_PTX=/path/to/kernels_sm11.ptx
+nv-sglrun ./llama-server ... -ngl <n> ...
+```
+
+Or set `NV_SGLRUN` / rely on auto-wrap (see below):
+
+```sh
+export NV_SGLRUN=/usr/local/bin/nv-sglrun
+sh scripts/serve.sh <node>
+```
+
+`scripts/lib/backend.sh` sets `SM11_LIBCUDA` when `FAMILIA_BACKEND=auto|sm11` on legacy NVIDIA hardware. **It does not replace nv-sglrun** — that is a **launcher** requirement on FreeBSD, not a link flag.
+
+### Why linking `-lcuda` does not remove nv-sglrun
+
+| Build | Link time | FreeBSD typical launch |
+|-------|-----------|-------------------------|
+| `GGML_SM11` | dlopen `libcuda.so.1` | `nv-sglrun llama-server …` |
+| `GGML_CUDA` | `-lcudart` / `-lcuda` | Same: ELF still native FreeBSD or hybrid; driver entry is compat |
+
+Without nv-sglrun, common failures: `cuInit` / `cuModuleLoadDataEx` errors, missing symbols, or silent fallback to CPU-only graphs.
+
+### Linux / CentOS big-RAM lab
+
+Native `libcuda.so.1` from the 340.x driver: **no** nv-sglrun; set `SM11_LIBCUDA` if needed.
+
+## Tests
+
+`test_sm11_live.cpp` is intended to run on angel as:
+
+```sh
+nv-sglrun ./test_sm11_live /path/to/kernels_sm11.ptx
+```
+
+## Related
+
+- familia `docs/vvram-ssd/PAGER.md` — mmap weights + device pager (often paired with SM11 on angel)
+- `code-bootstraps-llama.cpp` README — GeForce 8600 GT / FreeBSD kmod pin
