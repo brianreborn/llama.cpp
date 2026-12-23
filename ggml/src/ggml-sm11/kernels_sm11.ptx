@@ -280,7 +280,7 @@ DONE:
     .reg .u64 %rd<12>;
     .reg .f32 %f<8>;
     .reg .pred %p<4>;
-    .shared .align 4 .f32 sm[128];
+    .shared .align 64 .f32 sm[128];
 
     ld.param.u64 %rd1, [pdst];
     ld.param.u64 %rd2, [psrc];
@@ -362,7 +362,7 @@ DONE:
     .reg .u64 %rd<12>;
     .reg .f32 %f<10>;
     .reg .pred %p<4>;
-    .shared .align 4 .f32 sm[128];
+    .shared .align 64 .f32 sm[128];
 
     ld.param.u64 %rd1, [pdst];
     ld.param.u64 %rd2, [psrc];
@@ -481,7 +481,7 @@ DONE:
     .reg .u64 %rd<12>;
     .reg .f32 %f<10>;
     .reg .pred %p<4>;
-    .shared .align 4 .f32 sm[128];
+    .shared .align 64 .f32 sm[128];
 
     ld.param.u64 %rd1, [pdst];
     ld.param.u64 %rd2, [psrc];
@@ -645,7 +645,7 @@ DONE:
     .reg .u64 %rd<14>;
     .reg .f32 %f<8>;
     .reg .pred %p<4>;
-    .shared .align 4 .f32 sm[128];
+    .shared .align 64 .f32 sm[128];
 
     ld.param.u64 %rd1, [py]; // [n, m]
     ld.param.u64 %rd2, [pw]; // [m, k]
@@ -727,7 +727,7 @@ DONE:
     .reg .u32 %r<16>;
     .reg .u64 %rd<10>;
     .reg .f32 %f<14>;
-    .reg .pred %p<3>;
+    .reg .pred %p<5>;
 
     ld.param.u64 %rd1, [pdst];
     ld.param.u64 %rd2, [psrc];
@@ -818,7 +818,7 @@ DONE:
     .reg .u64 %rd<16>;
     .reg .f32 %f<10>;
     .reg .pred %p<5>;
-    .shared .align 4 .f32 sm[128];
+    .shared .align 64 .f32 sm[128];
 
     ld.param.u64 %rd1, [py];
     ld.param.u64 %rd2, [pw];
@@ -947,7 +947,7 @@ DONE:
     .reg .u64 %rd<16>;
     .reg .f32 %f<10>;
     .reg .pred %p<5>;
-    .shared .align 4 .f32 sm[128];
+    .shared .align 64 .f32 sm[128];
 
     ld.param.u64 %rd1, [py];
     ld.param.u64 %rd2, [pw];

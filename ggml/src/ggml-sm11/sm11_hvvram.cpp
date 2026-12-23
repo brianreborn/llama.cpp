@@ -1,6 +1,10 @@
 #include "sm11_iface.h"
+#include "sm11_align.h"
+#include "sm11_nvso.h"
 
 #include "ggml-impl.h"
+#include "ggml-backend-impl.h"
+#define GGML_COMMON_DECL_CPP
 #include "ggml-common.h"
 
 #include <algorithm>
@@ -42,12 +46,6 @@ int env_int(const char * name, int def) {
 
 } // namespace
 
-struct sm11_cuda_api {
-    int (* cuMemcpyHtoD)(unsigned long long, const void *, size_t) = nullptr;
-    int (* cuMemcpyDtoH)(void *, unsigned long long, size_t) = nullptr;
-    int (* cuMemAlloc)(unsigned long long *, size_t) = nullptr;
-    int (* cuMemFree)(unsigned long long) = nullptr;
-};
 
 struct sm11_hvvram_state {
     sm11_cuda_api *         cu = nullptr;
@@ -93,8 +91,8 @@ sm11_hvvram_state * sm11_hvvram_create(sm11_cuda_api * cu) {
     p->stats = env_bool("SM11_PAGER_STATS", env_bool("GGML_SM11_PAGER_STATS", false));
 
     const int arena_mib = env_int("SM11_ARENA_MIB", 192);
-    p->arena_bytes = (size_t) std::max(1, arena_mib) * 1024u * 1024u;
-    p->scratch_bytes = QK_K * sizeof(float);
+    p->arena_bytes = sm11_dual_align_up((size_t) std::max(1, arena_mib) * 1024u * 1024u);
+    p->scratch_bytes = sm11_dual_align_up(QK_K * sizeof(float));
 
     if (!p->enable) return p;
 
@@ -160,7 +158,17 @@ bool sm11_hvvram_stage_block(sm11_hvvram_state * p,
         fprintf(stderr, "ggml-sm11 pager: block %zu > arena %zu\n", nbytes, p->arena_bytes);
         return false;
     }
-    if (p->cu->cuMemcpyHtoD(gpu_dst, host_src, nbytes) != 0) return false;
+    /* Pin OS-pager pages, account the tile, then CUDA H2D. nvso does not move bytes. */
+    int tile_id = 0;
+    if (nbytes <= 0xffffffffu) {
+        tile_id = sm11_nvso_tile_pin((uint64_t) (uintptr_t) host_src, (uint32_t) nbytes, gpu_dst);
+        (void) sm11_nvso_post_h2d((uint64_t) (uintptr_t) host_src, gpu_dst, (uint32_t) nbytes);
+    }
+    if (p->cu->cuMemcpyHtoD(gpu_dst, host_src, nbytes) != 0) {
+        if (tile_id > 0) sm11_nvso_tile_unpin((uint32_t) tile_id);
+        return false;
+    }
+    if (tile_id > 0) sm11_nvso_tile_unpin((uint32_t) tile_id);
   p->blocks_staged++;
     p->bytes_staged += nbytes;
     double elapsed = now_ms() - t0;

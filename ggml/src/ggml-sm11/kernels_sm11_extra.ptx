@@ -1,0 +1,674 @@
+
+.visible .entry sm11_sub_f32(
+    .param .u64 pdst,
+    .param .u64 pa,
+    .param .u64 pb,
+    .param .u32 pn,
+    .param .u32 pnb)
+{
+    .reg .u32 %r<8>;
+    .reg .u64 %rd<8>;
+    .reg .f32 %f<4>;
+    .reg .pred %p<2>;
+    ld.param.u64 %rd1, [pdst];
+    ld.param.u64 %rd2, [pa];
+    ld.param.u64 %rd3, [pb];
+    ld.param.u32 %r1, [pn];
+    ld.param.u32 %r2, [pnb];
+    mov.u32 %r3, %ctaid.x;
+    mov.u32 %r4, %ntid.x;
+    mov.u32 %r5, %tid.x;
+    mad.lo.u32 %r6, %r3, %r4, %r5;
+    setp.ge.u32 %p1, %r6, %r1;
+    @%p1 bra DONE;
+    rem.u32 %r7, %r6, %r2;
+    mul.wide.u32 %rd4, %r6, 4;
+    mul.wide.u32 %rd5, %r7, 4;
+    add.u64 %rd6, %rd2, %rd4;
+    add.u64 %rd7, %rd3, %rd5;
+    ld.global.f32 %f1, [%rd6];
+    ld.global.f32 %f2, [%rd7];
+    sub.f32 %f3, %f1, %f2;
+    add.u64 %rd6, %rd1, %rd4;
+    st.global.f32 [%rd6], %f3;
+DONE:
+    exit;
+}
+
+.visible .entry sm11_sigmoid_f32(
+    .param .u64 pdst,
+    .param .u64 psrc,
+    .param .u32 pn)
+{
+    .reg .u32 %r<6>;
+    .reg .u64 %rd<6>;
+    .reg .f32 %f<5>;
+    .reg .pred %p<2>;
+    ld.param.u64 %rd1, [pdst];
+    ld.param.u64 %rd2, [psrc];
+    ld.param.u32 %r1, [pn];
+    mov.u32 %r2, %ctaid.x;
+    mov.u32 %r3, %ntid.x;
+    mov.u32 %r4, %tid.x;
+    mad.lo.u32 %r5, %r2, %r3, %r4;
+    setp.ge.u32 %p1, %r5, %r1;
+    @%p1 bra DONE;
+    mul.wide.u32 %rd3, %r5, 4;
+    add.u64 %rd4, %rd2, %rd3;
+    add.u64 %rd5, %rd1, %rd3;
+    ld.global.f32 %f1, [%rd4];
+    mul.f32 %f2, %f1, 0fBFB8AA3B;
+    ex2.approx.f32 %f3, %f2;
+    add.f32 %f3, %f3, 0f3F800000;
+    rcp.approx.f32 %f4, %f3;
+    st.global.f32 [%rd5], %f4;
+DONE:
+    exit;
+}
+
+.visible .entry sm11_ssm_conv_f32(
+    .param .u64 pdst,
+    .param .u64 psx,
+    .param .u64 pc,
+    .param .u32 pnc,
+    .param .u32 pncs,
+    .param .u32 pnr,
+    .param .u32 pnt,
+    .param .u32 pns)
+{
+    .reg .u32 %r<16>;
+    .reg .u64 %rd<12>;
+    .reg .f32 %f<6>;
+    .reg .pred %p<3>;
+    ld.param.u64 %rd1, [pdst];
+    ld.param.u64 %rd2, [psx];
+    ld.param.u64 %rd3, [pc];
+    ld.param.u32 %r1, [pnc];
+    ld.param.u32 %r2, [pncs];
+    ld.param.u32 %r3, [pnr];
+    ld.param.u32 %r4, [pnt];
+    ld.param.u32 %r5, [pns];
+    mov.u32 %r6, %ctaid.x;
+    mov.u32 %r7, %ntid.x;
+    mov.u32 %r8, %tid.x;
+    mad.lo.u32 %r9, %r6, %r7, %r8;
+    mul.lo.u32 %r10, %r3, %r4;
+    mul.lo.u32 %r10, %r10, %r5;
+    setp.ge.u32 %p1, %r9, %r10;
+    @%p1 bra DONE;
+    rem.u32 %r11, %r9, %r3;
+    div.u32 %r12, %r9, %r3;
+    rem.u32 %r13, %r12, %r4;
+    div.u32 %r14, %r12, %r4;
+    mul.lo.u32 %r15, %r14, %r3;
+    add.u32 %r15, %r15, %r11;
+    mul.lo.u32 %r15, %r15, %r2;
+    add.u32 %r15, %r15, %r13;
+    mul.wide.u32 %rd4, %r15, 4;
+    add.u64 %rd5, %rd2, %rd4;
+    mul.lo.u32 %r15, %r11, %r1;
+    mul.wide.u32 %rd6, %r15, 4;
+    add.u64 %rd7, %rd3, %rd6;
+    mov.f32 %f1, 0f00000000;
+    mov.u32 %r15, 0;
+CLOOP:
+    setp.ge.u32 %p2, %r15, %r1;
+    @%p2 bra CSTORE;
+    mul.wide.u32 %rd8, %r15, 4;
+    add.u64 %rd9, %rd5, %rd8;
+    add.u64 %rd10, %rd7, %rd8;
+    ld.global.f32 %f2, [%rd9];
+    ld.global.f32 %f3, [%rd10];
+    mad.f32 %f1, %f2, %f3, %f1;
+    add.u32 %r15, %r15, 1;
+    bra CLOOP;
+CSTORE:
+    mul.wide.u32 %rd11, %r9, 4;
+    add.u64 %rd11, %rd1, %rd11;
+    st.global.f32 [%rd11], %f1;
+DONE:
+    exit;
+}
+
+.visible .entry sm11_soft_max_mask_f32(
+    .param .u64 pdst,
+    .param .u64 psrc,
+    .param .u64 pmask,
+    .param .u32 pncols,
+    .param .u32 pnrows,
+    .param .f32 pscale)
+{
+    .reg .u32 %r<10>;
+    .reg .u64 %rd<14>;
+    .reg .f32 %f<12>;
+    .reg .pred %p<4>;
+    .shared .align 64 .f32 sm[128];
+    ld.param.u64 %rd1, [pdst];
+    ld.param.u64 %rd2, [psrc];
+    ld.param.u64 %rd3, [pmask];
+    ld.param.u32 %r1, [pncols];
+    ld.param.u32 %r2, [pnrows];
+    ld.param.f32 %f4, [pscale];
+    mov.u32 %r3, %ctaid.x;
+    setp.ge.u32 %p1, %r3, %r2;
+    @%p1 bra DONE;
+    mov.u32 %r4, %tid.x;
+    mul.wide.u32 %rd4, %r3, %r1;
+    shl.b64 %rd4, %rd4, 2;
+    add.u64 %rd5, %rd2, %rd4;
+    add.u64 %rd6, %rd1, %rd4;
+    add.u64 %rd7, %rd3, %rd4;
+    mov.f32 %f1, 0fFF7FFFFF;
+    mov.u32 %r5, %r4;
+MXLOOP:
+    setp.ge.u32 %p2, %r5, %r1;
+    @%p2 bra MXRED;
+    mul.wide.u32 %rd8, %r5, 4;
+    add.u64 %rd9, %rd5, %rd8;
+    add.u64 %rd10, %rd7, %rd8;
+    ld.global.f32 %f2, [%rd9];
+    ld.global.f32 %f3, [%rd10];
+    mul.f32 %f2, %f2, %f4;
+    add.f32 %f2, %f2, %f3;
+    max.f32 %f1, %f1, %f2;
+    add.u32 %r5, %r5, 128;
+    bra MXLOOP;
+MXRED:
+    mov.u64 %rd11, sm;
+    mul.wide.u32 %rd12, %r4, 4;
+    add.u64 %rd12, %rd11, %rd12;
+    st.shared.f32 [%rd12], %f1;
+    mov.u32 %r6, 64;
+MXRLOOP:
+    bar.sync 0;
+    setp.ge.u32 %p2, %r4, %r6;
+    @%p2 bra MXRSKIP;
+    add.u64 %rd13, %rd12, %rd12;
+    mul.wide.u32 %rd8, %r6, 4;
+    add.u64 %rd13, %rd12, %rd8;
+    ld.shared.f32 %f2, [%rd12];
+    ld.shared.f32 %f3, [%rd13];
+    max.f32 %f2, %f2, %f3;
+    st.shared.f32 [%rd12], %f2;
+MXRSKIP:
+    shr.u32 %r6, %r6, 1;
+    setp.ne.u32 %p3, %r6, 0;
+    @%p3 bra MXRLOOP;
+    bar.sync 0;
+    ld.shared.f32 %f5, [%rd11];
+    mov.f32 %f6, 0f00000000;
+    mov.u32 %r5, %r4;
+SMLOOP:
+    setp.ge.u32 %p2, %r5, %r1;
+    @%p2 bra SMRED;
+    mul.wide.u32 %rd8, %r5, 4;
+    add.u64 %rd9, %rd5, %rd8;
+    add.u64 %rd10, %rd7, %rd8;
+    add.u64 %rd13, %rd6, %rd8;
+    ld.global.f32 %f2, [%rd9];
+    ld.global.f32 %f3, [%rd10];
+    mul.f32 %f2, %f2, %f4;
+    add.f32 %f2, %f2, %f3;
+    sub.f32 %f2, %f2, %f5;
+    mul.f32 %f2, %f2, 0f3FB8AA3B;
+    ex2.approx.f32 %f2, %f2;
+    st.global.f32 [%rd13], %f2;
+    add.f32 %f6, %f6, %f2;
+    add.u32 %r5, %r5, 128;
+    bra SMLOOP;
+SMRED:
+    st.shared.f32 [%rd12], %f6;
+    mov.u32 %r6, 64;
+SMRLOOP:
+    bar.sync 0;
+    setp.ge.u32 %p2, %r4, %r6;
+    @%p2 bra SMRSKIP;
+    mul.wide.u32 %rd8, %r6, 4;
+    add.u64 %rd13, %rd12, %rd8;
+    ld.shared.f32 %f2, [%rd12];
+    ld.shared.f32 %f3, [%rd13];
+    add.f32 %f2, %f2, %f3;
+    st.shared.f32 [%rd12], %f2;
+SMRSKIP:
+    shr.u32 %r6, %r6, 1;
+    setp.ne.u32 %p3, %r6, 0;
+    @%p3 bra SMRLOOP;
+    bar.sync 0;
+    ld.shared.f32 %f7, [%rd11];
+    rcp.approx.f32 %f7, %f7;
+    mov.u32 %r5, %r4;
+NRMLOOP:
+    setp.ge.u32 %p2, %r5, %r1;
+    @%p2 bra DONE;
+    mul.wide.u32 %rd8, %r5, 4;
+    add.u64 %rd13, %rd6, %rd8;
+    ld.global.f32 %f2, [%rd13];
+    mul.f32 %f2, %f2, %f7;
+    st.global.f32 [%rd13], %f2;
+    add.u32 %r5, %r5, 128;
+    bra NRMLOOP;
+DONE:
+    exit;
+}
+
+.visible .entry sm11_dequant_q4_K(
+    .param .u64 pdst,
+    .param .u64 psrc,
+    .param .u32 pn)
+{
+    .reg .u32 %r<28>;
+    .reg .u64 %rd<10>;
+    .reg .f32 %f<10>;
+    .reg .pred %p<6>;
+    ld.param.u64 %rd1, [pdst];
+    ld.param.u64 %rd2, [psrc];
+    ld.param.u32 %r1, [pn];
+    mov.u32 %r2, %ctaid.x;
+    mov.u32 %r3, %ntid.x;
+    mov.u32 %r4, %tid.x;
+    mad.lo.u32 %r5, %r2, %r3, %r4;
+    setp.ge.u32 %p1, %r5, %r1;
+    @%p1 bra DONE;
+    shr.u32 %r6, %r5, 8;
+    and.b32 %r7, %r5, 255;
+    mul.wide.u32 %rd3, %r6, 144;
+    add.u64 %rd4, %rd2, %rd3;
+    ld.global.u8 %r8, [%rd4];
+    ld.global.u8 %r9, [%rd4+1];
+    shl.b32 %r9, %r9, 8;
+    or.b32 %r8, %r8, %r9;
+    and.b32 %r10, %r8, 0x8000;
+    shl.b32 %r10, %r10, 16;
+    and.b32 %r11, %r8, 0x7C00;
+    and.b32 %r12, %r8, 0x03FF;
+    setp.eq.u32 %p2, %r11, 0;
+    @%p2 bra DZERO;
+    shr.u32 %r11, %r11, 10;
+    add.u32 %r11, %r11, 112;
+    shl.b32 %r11, %r11, 23;
+    shl.b32 %r12, %r12, 13;
+    or.b32 %r10, %r10, %r11;
+    or.b32 %r10, %r10, %r12;
+    mov.b32 %f1, %r10;
+    bra DOK;
+DZERO:
+    mov.f32 %f1, 0f00000000;
+DOK:
+    ld.global.u8 %r8, [%rd4+2];
+    ld.global.u8 %r9, [%rd4+3];
+    shl.b32 %r9, %r9, 8;
+    or.b32 %r8, %r8, %r9;
+    and.b32 %r10, %r8, 0x8000;
+    shl.b32 %r10, %r10, 16;
+    and.b32 %r11, %r8, 0x7C00;
+    and.b32 %r12, %r8, 0x03FF;
+    setp.eq.u32 %p2, %r11, 0;
+    @%p2 bra MZERO;
+    shr.u32 %r11, %r11, 10;
+    add.u32 %r11, %r11, 112;
+    shl.b32 %r11, %r11, 23;
+    shl.b32 %r12, %r12, 13;
+    or.b32 %r10, %r10, %r11;
+    or.b32 %r10, %r10, %r12;
+    mov.b32 %f2, %r10;
+    bra MOK;
+MZERO:
+    mov.f32 %f2, 0f00000000;
+MOK:
+    shr.u32 %r13, %r7, 5;
+    add.u64 %rd5, %rd4, 4;
+    setp.lt.u32 %p3, %r13, 4;
+    @%p3 bra SCLO;
+    add.u32 %r14, %r13, 4;
+    cvt.u64.u32 %rd6, %r14;
+    add.u64 %rd6, %rd5, %rd6;
+    ld.global.u8 %r15, [%rd6];
+    sub.u32 %r16, %r13, 4;
+    cvt.u64.u32 %rd7, %r16;
+    add.u64 %rd7, %rd5, %rd7;
+    ld.global.u8 %r17, [%rd7];
+    and.b32 %r18, %r15, 15;
+    shr.u32 %r19, %r17, 6;
+    shl.b32 %r19, %r19, 4;
+    or.b32 %r20, %r18, %r19;
+    shr.u32 %r21, %r15, 4;
+    cvt.u64.u32 %rd8, %r13;
+    add.u64 %rd8, %rd5, %rd8;
+    ld.global.u8 %r22, [%rd8];
+    shr.u32 %r23, %r22, 6;
+    shl.b32 %r23, %r23, 4;
+    or.b32 %r24, %r21, %r23;
+    bra SOK;
+SCLO:
+    cvt.u64.u32 %rd6, %r13;
+    add.u64 %rd6, %rd5, %rd6;
+    ld.global.u8 %r15, [%rd6];
+    and.b32 %r20, %r15, 63;
+    add.u32 %r16, %r13, 4;
+    cvt.u64.u32 %rd7, %r16;
+    add.u64 %rd7, %rd5, %rd7;
+    ld.global.u8 %r17, [%rd7];
+    and.b32 %r24, %r17, 63;
+SOK:
+    cvt.rn.f32.u32 %f3, %r20;
+    cvt.rn.f32.u32 %f4, %r24;
+    mul.f32 %f5, %f1, %f3;
+    mul.f32 %f6, %f2, %f4;
+    shr.u32 %r25, %r7, 6;
+    shl.b32 %r25, %r25, 5;
+    and.b32 %r26, %r7, 31;
+    add.u32 %r25, %r25, %r26;
+    cvt.u64.u32 %rd9, %r25;
+    add.u64 %rd9, %rd4, %rd9;
+    add.u64 %rd9, %rd9, 16;
+    ld.global.u8 %r27, [%rd9];
+    and.b32 %r8, %r7, 32;
+    setp.eq.u32 %p4, %r8, 0;
+    @%p4 bra QLO;
+    shr.u32 %r27, %r27, 4;
+QLO:
+    and.b32 %r27, %r27, 15;
+    cvt.rn.f32.u32 %f7, %r27;
+    mul.f32 %f8, %f5, %f7;
+    sub.f32 %f8, %f8, %f6;
+    mul.wide.u32 %rd3, %r5, 4;
+    add.u64 %rd3, %rd1, %rd3;
+    st.global.f32 [%rd3], %f8;
+DONE:
+    exit;
+}
+
+.visible .entry sm11_mul_mat_q4_K(
+    .param .u64 py,
+    .param .u64 pw,
+    .param .u64 px,
+    .param .u32 pk,
+    .param .u32 pm,
+    .param .u32 pn)
+{
+    .reg .u32 %r<12>;
+    .reg .u64 %rd<14>;
+    .reg .f32 %f<8>;
+    .reg .pred %p<4>;
+    .shared .align 64 .f32 sm[128];
+    ld.param.u64 %rd1, [py];
+    ld.param.u64 %rd2, [pw];
+    ld.param.u64 %rd3, [px];
+    ld.param.u32 %r1, [pk];
+    ld.param.u32 %r2, [pm];
+    ld.param.u32 %r3, [pn];
+    mov.u32 %r4, %ctaid.x;
+    mov.u32 %r5, %ctaid.y;
+    setp.ge.u32 %p1, %r4, %r2;
+    @%p1 bra DONE;
+    setp.ge.u32 %p1, %r5, %r3;
+    @%p1 bra DONE;
+    mul.wide.u32 %rd4, %r4, %r1;
+    shl.b64 %rd4, %rd4, 2;
+    add.u64 %rd4, %rd2, %rd4;
+    mul.wide.u32 %rd5, %r5, %r1;
+    shl.b64 %rd5, %rd5, 2;
+    add.u64 %rd5, %rd3, %rd5;
+    mov.u32 %r6, %tid.x;
+    mov.f32 %f1, 0f00000000;
+    mov.u32 %r7, %r6;
+LOOP:
+    setp.ge.u32 %p2, %r7, %r1;
+    @%p2 bra RED;
+    mul.wide.u32 %rd6, %r7, 4;
+    add.u64 %rd7, %rd4, %rd6;
+    add.u64 %rd8, %rd5, %rd6;
+    ld.global.f32 %f2, [%rd7];
+    ld.global.f32 %f3, [%rd8];
+    mad.f32 %f1, %f2, %f3, %f1;
+    add.u32 %r7, %r7, 128;
+    bra LOOP;
+RED:
+    mov.u64 %rd9, sm;
+    mul.wide.u32 %rd10, %r6, 4;
+    add.u64 %rd10, %rd9, %rd10;
+    st.shared.f32 [%rd10], %f1;
+    mov.u32 %r8, 64;
+RLOOP:
+    bar.sync 0;
+    setp.ge.u32 %p2, %r6, %r8;
+    @%p2 bra RSKIP;
+    mul.wide.u32 %rd11, %r8, 4;
+    add.u64 %rd11, %rd10, %rd11;
+    ld.shared.f32 %f2, [%rd10];
+    ld.shared.f32 %f3, [%rd11];
+    add.f32 %f2, %f2, %f3;
+    st.shared.f32 [%rd10], %f2;
+RSKIP:
+    shr.u32 %r8, %r8, 1;
+    setp.ne.u32 %p3, %r8, 0;
+    @%p3 bra RLOOP;
+    setp.ne.u32 %p2, %r6, 0;
+    @%p2 bra DONE;
+    ld.shared.f32 %f6, [%rd9];
+    mad.lo.u32 %r9, %r5, %r2, %r4;
+    mul.wide.u32 %rd12, %r9, 4;
+    add.u64 %rd12, %rd1, %rd12;
+    st.global.f32 [%rd12], %f6;
+DONE:
+    exit;
+}
+
+.visible .entry sm11_rope_neox_f32(
+    .param .u64 pdst,
+    .param .u64 psrc,
+    .param .u64 ppos,
+    .param .u32 pn_dims,
+    .param .u32 pne0,
+    .param .u32 pne1,
+    .param .u32 pne2,
+    .param .f32 pfreq_base,
+    .param .f32 pfreq_scale)
+{
+    .reg .u32 %r<16>;
+    .reg .u64 %rd<12>;
+    .reg .f32 %f<14>;
+    .reg .pred %p<3>;
+    ld.param.u64 %rd1, [pdst];
+    ld.param.u64 %rd2, [psrc];
+    ld.param.u64 %rd3, [ppos];
+    ld.param.u32 %r1, [pn_dims];
+    ld.param.u32 %r2, [pne0];
+    ld.param.u32 %r3, [pne1];
+    ld.param.u32 %r4, [pne2];
+    ld.param.f32 %f1, [pfreq_base];
+    ld.param.f32 %f2, [pfreq_scale];
+    mov.u32 %r5, %ctaid.x;
+    mov.u32 %r6, %ctaid.y;
+    setp.ge.u32 %p1, %r5, %r3;
+    @%p1 bra DONE;
+    setp.ge.u32 %p1, %r6, %r4;
+    @%p1 bra DONE;
+    mul.wide.u32 %rd4, %r6, 4;
+    add.u64 %rd4, %rd3, %rd4;
+    ld.global.s32 %r7, [%rd4];
+    cvt.rn.f32.s32 %f3, %r7;
+    mad.lo.u32 %r8, %r6, %r3, %r5;
+    mul.lo.u32 %r8, %r8, %r2;
+    mul.wide.u32 %rd5, %r8, 4;
+    add.u64 %rd6, %rd2, %rd5;
+    add.u64 %rd7, %rd1, %rd5;
+    mov.u32 %r9, %tid.x;
+    shr.u32 %r10, %r1, 1;
+    setp.ge.u32 %p1, %r9, %r2;
+    @%p1 bra DONE;
+    setp.ge.u32 %p2, %r9, %r10;
+    @%p2 bra TAIL;
+    lg2.approx.f32 %f4, %f1;
+    cvt.rn.f32.u32 %f5, %r9;
+    cvt.rn.f32.u32 %f6, %r1;
+    div.approx.f32 %f5, %f5, %f6;
+    mul.f32 %f5, %f5, %f4;
+    neg.f32 %f5, %f5;
+    ex2.approx.f32 %f5, %f5;
+    mul.f32 %f5, %f5, %f2;
+    mul.f32 %f5, %f5, %f3;
+    cos.approx.f32 %f6, %f5;
+    sin.approx.f32 %f7, %f5;
+    mul.wide.u32 %rd8, %r9, 4;
+    add.u64 %rd8, %rd6, %rd8;
+    ld.global.f32 %f8, [%rd8];
+    add.u32 %r11, %r9, %r10;
+    mul.wide.u32 %rd9, %r11, 4;
+    add.u64 %rd10, %rd6, %rd9;
+    ld.global.f32 %f9, [%rd10];
+    mul.f32 %f10, %f8, %f6;
+    mul.f32 %f11, %f9, %f7;
+    sub.f32 %f10, %f10, %f11;
+    mul.f32 %f12, %f8, %f7;
+    mad.f32 %f12, %f9, %f6, %f12;
+    add.u64 %rd11, %rd7, %rd8;
+    st.global.f32 [%rd11], %f10;
+    add.u64 %rd11, %rd7, %rd9;
+    st.global.f32 [%rd11], %f12;
+    bra DONE;
+TAIL:
+    setp.ge.u32 %p1, %r9, %r1;
+    @%p1 bra COPY;
+    bra DONE;
+COPY:
+    mul.wide.u32 %rd8, %r9, 4;
+    add.u64 %rd8, %rd6, %rd8;
+    add.u64 %rd9, %rd7, %rd8;
+    ld.global.f32 %f8, [%rd8];
+    st.global.f32 [%rd9], %f8;
+DONE:
+    exit;
+}
+
+.visible .entry sm11_mul_bcast_f32(
+    .param .u64 pdst,
+    .param .u64 pa,
+    .param .u64 pb,
+    .param .u32 pne0,
+    .param .u32 pne1,
+    .param .u32 pne2,
+    .param .u32 pne3,
+    .param .u32 pnb0,
+    .param .u32 pnb1,
+    .param .u32 pnb2,
+    .param .u32 pnb3)
+{
+    .reg .u32 %r<20>;
+    .reg .u64 %rd<8>;
+    .reg .f32 %f<4>;
+    .reg .pred %p<2>;
+    ld.param.u64 %rd1, [pdst];
+    ld.param.u64 %rd2, [pa];
+    ld.param.u64 %rd3, [pb];
+    ld.param.u32 %r1, [pne0];
+    ld.param.u32 %r2, [pne1];
+    ld.param.u32 %r3, [pne2];
+    ld.param.u32 %r4, [pne3];
+    ld.param.u32 %r5, [pnb0];
+    ld.param.u32 %r6, [pnb1];
+    ld.param.u32 %r7, [pnb2];
+    ld.param.u32 %r8, [pnb3];
+    mov.u32 %r9, %ctaid.x;
+    mov.u32 %r10, %ntid.x;
+    mov.u32 %r11, %tid.x;
+    mad.lo.u32 %r12, %r9, %r10, %r11;
+    mul.lo.u32 %r13, %r1, %r2;
+    mul.lo.u32 %r13, %r13, %r3;
+    mul.lo.u32 %r13, %r13, %r4;
+    setp.ge.u32 %p1, %r12, %r13;
+    @%p1 bra DONE;
+    rem.u32 %r14, %r12, %r1;
+    div.u32 %r15, %r12, %r1;
+    rem.u32 %r16, %r15, %r2;
+    div.u32 %r15, %r15, %r2;
+    rem.u32 %r17, %r15, %r3;
+    div.u32 %r18, %r15, %r3;
+    rem.u32 %r14, %r14, %r5;
+    rem.u32 %r16, %r16, %r6;
+    rem.u32 %r17, %r17, %r7;
+    rem.u32 %r18, %r18, %r8;
+    mul.lo.u32 %r19, %r18, %r7;
+    add.u32 %r19, %r19, %r17;
+    mul.lo.u32 %r19, %r19, %r6;
+    add.u32 %r19, %r19, %r16;
+    mul.lo.u32 %r19, %r19, %r5;
+    add.u32 %r19, %r19, %r14;
+    mul.wide.u32 %rd4, %r12, 4;
+    mul.wide.u32 %rd5, %r19, 4;
+    add.u64 %rd6, %rd2, %rd4;
+    add.u64 %rd7, %rd3, %rd5;
+    ld.global.f32 %f1, [%rd6];
+    ld.global.f32 %f2, [%rd7];
+    mul.f32 %f3, %f1, %f2;
+    add.u64 %rd6, %rd1, %rd4;
+    st.global.f32 [%rd6], %f3;
+DONE:
+    exit;
+}
+
+.visible .entry sm11_add_bcast_f32(
+    .param .u64 pdst,
+    .param .u64 pa,
+    .param .u64 pb,
+    .param .u32 pne0,
+    .param .u32 pne1,
+    .param .u32 pne2,
+    .param .u32 pne3,
+    .param .u32 pnb0,
+    .param .u32 pnb1,
+    .param .u32 pnb2,
+    .param .u32 pnb3)
+{
+    .reg .u32 %r<20>;
+    .reg .u64 %rd<8>;
+    .reg .f32 %f<4>;
+    .reg .pred %p<2>;
+    ld.param.u64 %rd1, [pdst];
+    ld.param.u64 %rd2, [pa];
+    ld.param.u64 %rd3, [pb];
+    ld.param.u32 %r1, [pne0];
+    ld.param.u32 %r2, [pne1];
+    ld.param.u32 %r3, [pne2];
+    ld.param.u32 %r4, [pne3];
+    ld.param.u32 %r5, [pnb0];
+    ld.param.u32 %r6, [pnb1];
+    ld.param.u32 %r7, [pnb2];
+    ld.param.u32 %r8, [pnb3];
+    mov.u32 %r9, %ctaid.x;
+    mov.u32 %r10, %ntid.x;
+    mov.u32 %r11, %tid.x;
+    mad.lo.u32 %r12, %r9, %r10, %r11;
+    mul.lo.u32 %r13, %r1, %r2;
+    mul.lo.u32 %r13, %r13, %r3;
+    mul.lo.u32 %r13, %r13, %r4;
+    setp.ge.u32 %p1, %r12, %r13;
+    @%p1 bra DONE;
+    rem.u32 %r14, %r12, %r1;
+    div.u32 %r15, %r12, %r1;
+    rem.u32 %r16, %r15, %r2;
+    div.u32 %r15, %r15, %r2;
+    rem.u32 %r17, %r15, %r3;
+    div.u32 %r18, %r15, %r3;
+    rem.u32 %r14, %r14, %r5;
+    rem.u32 %r16, %r16, %r6;
+    rem.u32 %r17, %r17, %r7;
+    rem.u32 %r18, %r18, %r8;
+    mul.lo.u32 %r19, %r18, %r7;
+    add.u32 %r19, %r19, %r17;
+    mul.lo.u32 %r19, %r19, %r6;
+    add.u32 %r19, %r19, %r16;
+    mul.lo.u32 %r19, %r19, %r5;
+    add.u32 %r19, %r19, %r14;
+    mul.wide.u32 %rd4, %r12, 4;
+    mul.wide.u32 %rd5, %r19, 4;
+    add.u64 %rd6, %rd2, %rd4;
+    add.u64 %rd7, %rd3, %rd5;
+    ld.global.f32 %f1, [%rd6];
+    ld.global.f32 %f2, [%rd7];
+    add.f32 %f3, %f1, %f2;
+    add.u64 %rd6, %rd1, %rd4;
+    st.global.f32 [%rd6], %f3;
+DONE:
+    exit;
+}
