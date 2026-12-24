@@ -53,10 +53,14 @@ int env_int(const char * name, int def) {
 struct sm11_hvvram_state {
     sm11_cuda_api *         cu = nullptr;
     unsigned long long      arena = 0;
+    unsigned long long      ahead = 0;
     unsigned long long      accum = 0;
     unsigned long long      scratch_f32 = 0;
     size_t                  arena_bytes = 0;
+    size_t                  ahead_bytes = 0;
     size_t                  scratch_bytes = 0;
+    uintptr_t               ahead_host = 0;
+    size_t                  ahead_nbytes = 0;
     bool                    enable = true;
     bool                    prefetch = true;
     bool                    timing_pad = false;
@@ -67,6 +71,8 @@ struct sm11_hvvram_state {
     uint64_t bytes_staged  = 0;
     uint64_t prefetch_ops  = 0;
     uint64_t resident_hits = 0;
+    uint64_t ahead_ops     = 0;
+    uint64_t ahead_hits    = 0;
     double   stall_ms      = 0;
 
     struct resident_span {
@@ -82,10 +88,11 @@ struct sm11_hvvram_state {
         if (stats) {
             fprintf(stderr,
                     "ggml-sm11 pager: blocks_staged=%llu bytes_staged=%llu prefetch_ops=%llu "
-                    "resident_hits=%llu cache_used=%zu stall_ms=%.2f\n",
+                    "resident_hits=%llu cache_used=%zu stall_ms=%.2f ahead_ops=%llu ahead_hits=%llu\n",
                     (unsigned long long) blocks_staged, (unsigned long long) bytes_staged,
                     (unsigned long long) prefetch_ops, (unsigned long long) resident_hits,
-                    cache_used, stall_ms);
+                    cache_used, stall_ms,
+                    (unsigned long long) ahead_ops, (unsigned long long) ahead_hits);
         }
         if (cu) {
             for (resident_span & s : resident) {
@@ -94,6 +101,7 @@ struct sm11_hvvram_state {
             resident.clear();
             if (scratch_f32) cu->cuMemFree(scratch_f32);
             if (accum) cu->cuMemFree(accum);
+            if (ahead) cu->cuMemFree(ahead);
             if (arena) cu->cuMemFree(arena);
         }
     }
@@ -121,6 +129,16 @@ sm11_hvvram_state * sm11_hvvram_create(sm11_cuda_api * cu) {
         fprintf(stderr, "ggml-sm11 pager: cuMemAlloc arena failed\n");
         delete p;
         return nullptr;
+    }
+    // One predicted MUL_MAT weight. LFM3 FFN tensors are ~10.3 MiB; 16 MiB covers them.
+    // Alloc failure leaves stream-ahead as host WILLNEED only.
+    const int ahead_mib = env_int("SM11_STREAM_AHEAD_MIB", 16);
+    if (ahead_mib > 0) {
+        p->ahead_bytes = sm11_dual_align_up((size_t) ahead_mib * 1024u * 1024u);
+        if (cu->cuMemAlloc(&p->ahead, p->ahead_bytes) != 0) {
+            p->ahead = 0;
+            p->ahead_bytes = 0;
+        }
     }
     if (cu->cuMemAlloc(&p->accum, sizeof(float)) != 0 ||
         cu->cuMemAlloc(&p->scratch_f32, p->scratch_bytes) != 0) {
@@ -160,12 +178,24 @@ bool sm11_tensor_on_sm11_device(const ggml_tensor * t) {
     return n && strcmp(n, "SM11") == 0;
 }
 
+static void advise_range(const void * ptr, size_t len, int advice) {
+    if (!ptr || len == 0) return;
+#if defined(__FreeBSD__) || defined(MADV_SEQUENTIAL) || defined(MADV_WILLNEED)
+    const uintptr_t addr = (uintptr_t) ptr;
+    const uintptr_t page = addr & ~(uintptr_t) 4095;
+    const size_t span = len + (size_t) (addr - page);
+    madvise(reinterpret_cast<void *>(page), span, advice);
+#else
+    (void) advice;
+#endif
+}
+
 static void advise_sequential(const void * ptr, size_t len) {
-    (void) len;
-    if (!ptr) return;
-    // mmap advice requires the mapping base; callers pass tensor base when known.
 #if defined(MADV_SEQUENTIAL)
-    madvise(const_cast<void *>(ptr), len, MADV_SEQUENTIAL);
+    advise_range(ptr, len, MADV_SEQUENTIAL);
+#else
+    (void) ptr;
+    (void) len;
 #endif
 }
 
@@ -227,15 +257,30 @@ bool sm11_hvvram_reset_accum(sm11_hvvram_state * p) {
     return p->cu->cuMemcpyHtoD(p->accum, &z, sizeof(z)) == 0;
 }
 
-unsigned long long sm11_hvvram_resident(sm11_hvvram_state * p, const void * host, size_t nbytes) {
-    if (!p || !p->cu || !p->enable || !host || nbytes == 0) return 0;
+static unsigned long long resident_lookup(sm11_hvvram_state * p, const void * host, size_t nbytes, bool count) {
+    if (!p || !p->enable || !host || nbytes == 0) return 0;
     const uintptr_t h = (uintptr_t) host;
     for (const auto & s : p->resident) {
         if (h >= s.host && h + nbytes <= s.host + s.nbytes) {
-            p->resident_hits++;
+            if (count) p->resident_hits++;
             return s.gpu + (unsigned long long) (h - s.host);
         }
     }
+    return 0;
+}
+
+unsigned long long sm11_hvvram_resident_find(sm11_hvvram_state * p, const void * host, size_t nbytes) {
+    return resident_lookup(p, host, nbytes, true);
+}
+
+bool sm11_hvvram_resident_has(sm11_hvvram_state * p, const void * host, size_t nbytes) {
+    return resident_lookup(p, host, nbytes, false) != 0;
+}
+
+unsigned long long sm11_hvvram_resident(sm11_hvvram_state * p, const void * host, size_t nbytes) {
+    if (!p || !p->cu || !p->enable || !host || nbytes == 0) return 0;
+    const unsigned long long hit = sm11_hvvram_resident_find(p, host, nbytes);
+    if (hit) return hit;
     const size_t aligned = sm11_dual_align_up(nbytes);
     if (p->cache_budget == 0 || p->cache_used + aligned > p->cache_budget) return 0;
     unsigned long long gpu = 0;
@@ -244,7 +289,7 @@ unsigned long long sm11_hvvram_resident(sm11_hvvram_state * p, const void * host
         p->cu->cuMemFree(gpu);
         return 0;
     }
-    p->resident.push_back({ h, nbytes, gpu });
+    p->resident.push_back({ (uintptr_t) host, nbytes, gpu });
     p->cache_used += aligned;
     return gpu;
 }
@@ -253,6 +298,10 @@ void sm11_hvvram_drop_resident(sm11_hvvram_state * p, const void * host, size_t 
     if (!p || !host || nbytes == 0) return;
     const uintptr_t h0 = (uintptr_t) host;
     const uintptr_t h1 = h0 + nbytes;
+    if (p->ahead_host && h0 < p->ahead_host + p->ahead_nbytes && p->ahead_host < h1) {
+        p->ahead_host = 0;
+        p->ahead_nbytes = 0;
+    }
     for (size_t i = 0; i < p->resident.size(); ) {
         const auto & s = p->resident[i];
         const uintptr_t s1 = s.host + s.nbytes;
@@ -276,4 +325,50 @@ size_t sm11_hvvram_cache_bytes(sm11_hvvram_state * p) { return p ? p->cache_used
 
 void sm11_hvvram_note_weight_stream(const void * base, size_t nbytes) {
     advise_sequential(base, nbytes);
+}
+
+void sm11_hvvram_willneed(const void * host, size_t nbytes) {
+#if defined(MADV_WILLNEED)
+    advise_range(host, nbytes, MADV_WILLNEED);
+#endif
+    if (!host || nbytes == 0) return;
+    const char * c = (const char *) host;
+    for (size_t i = 0; i < nbytes; i += 4096) {
+        __builtin_prefetch(c + i, 0, 1);
+    }
+}
+
+unsigned long long sm11_hvvram_ahead(sm11_hvvram_state * p) { return p ? p->ahead : 0; }
+size_t sm11_hvvram_ahead_bytes(sm11_hvvram_state * p) { return p ? p->ahead_bytes : 0; }
+
+bool sm11_hvvram_ahead_holds(sm11_hvvram_state * p, const void * host, size_t nbytes) {
+    if (!p || !host || nbytes == 0 || !p->ahead || p->ahead_host == 0) return false;
+    return p->ahead_host == (uintptr_t) host && p->ahead_nbytes == nbytes;
+}
+
+bool sm11_hvvram_ahead_hit(sm11_hvvram_state * p, const void * host, size_t nbytes) {
+    if (!sm11_hvvram_ahead_holds(p, host, nbytes)) return false;
+    p->ahead_hits++;
+    return true;
+}
+
+bool sm11_hvvram_stage_ahead(sm11_hvvram_state * p, const void * host, size_t nbytes) {
+    if (!p || !host || nbytes == 0 || !p->ahead || nbytes > p->ahead_bytes) return false;
+    if (p->ahead_host == (uintptr_t) host && p->ahead_nbytes == nbytes) return true;
+    sm11_hvvram_willneed(host, nbytes);
+    if (!sm11_hvvram_stage_block(p, host, nbytes, p->ahead, nullptr, 0)) {
+        p->ahead_host = 0;
+        p->ahead_nbytes = 0;
+        return false;
+    }
+    p->ahead_host = (uintptr_t) host;
+    p->ahead_nbytes = nbytes;
+    p->ahead_ops++;
+    return true;
+}
+
+void sm11_hvvram_ahead_clear(sm11_hvvram_state * p) {
+    if (!p) return;
+    p->ahead_host = 0;
+    p->ahead_nbytes = 0;
 }
