@@ -35,7 +35,8 @@ double now_ms() {
 bool env_bool(const char * name, bool def) {
     const char * v = getenv(name);
     if (!v || !*v) return def;
-    return strcmp(v, "0") != 0 && strcasecmp(v, "false") != 0 && strcasecmp(v, "no") != 0;
+    return strcmp(v, "0") != 0 && strcasecmp(v, "false") != 0 &&
+           strcasecmp(v, "no") != 0 && strcasecmp(v, "off") != 0;
 }
 
 int env_int(const char * name, int def) {

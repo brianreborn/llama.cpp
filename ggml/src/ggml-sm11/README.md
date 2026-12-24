@@ -59,7 +59,7 @@ Host-backed MUL_MAT weights do not fit in G84 VRAM. The resident cache reuses sp
 | `SM11_PREDICT_PIN` | off | Set `1` to pin upcoming host weights through nvso |
 | `SM11_PREDICT_SPANS` | `4` | Predict-pin window size |
 | `SM11_GPU_MULMAT` | off | SM11 MUL_MAT stays off until this is `1` |
-| `SM11_REORDER` | off | Set `1` only after the SM11-R086 gate. Compile-out is `GGML_SM11_RISKY_REORDER`. |
+| `SM11_REORDER` | off | Set `1` only after the SM11-R086 gate. Compile-out is `GGML_SM11_RISKY_REORDER`. Compute restores the caller node order afterward, and only for the saved node count. |
 
 Pager stats (`SM11_PAGER_STATS=1`) print `ahead_ops` and `ahead_hits`.
 

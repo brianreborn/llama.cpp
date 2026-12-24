@@ -3431,6 +3431,17 @@ static enum ggml_status sm11_backend_graph_compute(ggml_backend_t backend, ggml_
         if (g_sm11_prof_last_end > 0) g_sm11_prof_outside += enter - g_sm11_prof_last_end;
     }
     // Result-preserving reorder stays off until the SM11-R086 gate passes.
+    // Save the caller order first. Compute may reorder, and a reused graph
+    // must see the original node order after this call returns.
+    std::vector<ggml_tensor *> saved_order;
+    if (cgraph->n_nodes > 0) {
+        saved_order.assign(cgraph->nodes, cgraph->nodes + cgraph->n_nodes);
+    }
+    auto restore_order = [&]() {
+        if (saved_order.empty()) return;
+        const int n = cgraph->n_nodes < (int) saved_order.size() ? cgraph->n_nodes : (int) saved_order.size();
+        for (int i = 0; i < n; ++i) cgraph->nodes[i] = saved_order[(size_t) i];
+    };
     sm11_reorder_graph(cgraph);
     // Move the first host MUL_MAT weight before the graph asks for it.
     sm11_predict_ahead(sctx, cgraph, 0);
@@ -3456,6 +3467,7 @@ static enum ggml_status sm11_backend_graph_compute(ggml_backend_t backend, ggml_
         }
         if (!sctx->fence()) {
             sm11_hvvram_predict_release_all(sctx->pager);
+            restore_order();
             return GGML_STATUS_FAILED;
         }
         g_fallback_sctx = sctx;
@@ -3475,6 +3487,7 @@ static enum ggml_status sm11_backend_graph_compute(ggml_backend_t backend, ggml_
             fprintf(stderr, "ggml-sm11: unsupported op %s and host fallback failed\n",
                     ggml_op_name(node->op));
             sm11_hvvram_predict_release_all(sctx->pager);
+            restore_order();
             return GGML_STATUS_FAILED;
         }
         account(true);
@@ -3489,6 +3502,7 @@ static enum ggml_status sm11_backend_graph_compute(ggml_backend_t backend, ggml_
     sm11_stream_ahead_graph(sctx, cgraph, 0);
     const bool fenced = sctx->fence();
     sm11_hvvram_predict_release_all(sctx->pager);
+    restore_order();
     return fenced ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
 }
 
