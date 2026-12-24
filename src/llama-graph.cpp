@@ -168,6 +168,18 @@ void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
         ggml_backend_tensor_set(mixed_tokens, ids.data(),    0, ggml_nbytes(mixed_tokens));
         ggml_backend_tensor_set(mixed_slots,  slots.data(),  0, ggml_nbytes(mixed_slots));
         ubatch->set_input_embd(mixed_embd);
+    } else if (mixed_slots && mixed_tokens && ubatch->token) {
+        // The mixed branch is still present for non-mixed text batches. Write
+        // identity slots so SET_ROWS never reads leftover compute-buffer bytes.
+        const int64_t n_tok_rows = mixed_tokens->ne[0];
+        std::vector<int32_t> ids((size_t) n_tok_rows);
+        std::vector<int64_t> slots((size_t) n_tok_rows);
+        for (int64_t i = 0; i < n_tok_rows; ++i) {
+            ids[(size_t) i] = ubatch->token[i];
+            slots[(size_t) i] = i;
+        }
+        ggml_backend_tensor_set(mixed_tokens, ids.data(),   0, ggml_nbytes(mixed_tokens));
+        ggml_backend_tensor_set(mixed_slots,  slots.data(), 0, ggml_nbytes(mixed_slots));
     }
 
     if (scale_rows) {

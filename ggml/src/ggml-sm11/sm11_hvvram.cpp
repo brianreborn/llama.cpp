@@ -1,5 +1,6 @@
 #include "sm11_iface.h"
 #include "sm11_align.h"
+#include "sm11_internal.h"
 #include "sm11_nvso.h"
 
 #include "ggml-impl.h"
@@ -9,6 +10,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -16,6 +18,7 @@
 #include <fcntl.h>
 #include <time.h>
 #include <unistd.h>
+#include <vector>
 
 #if defined(__FreeBSD__)
 #include <sys/mman.h>
@@ -63,16 +66,32 @@ struct sm11_hvvram_state {
     uint64_t blocks_staged = 0;
     uint64_t bytes_staged  = 0;
     uint64_t prefetch_ops  = 0;
+    uint64_t resident_hits = 0;
     double   stall_ms      = 0;
+
+    struct resident_span {
+        uintptr_t host = 0;
+        size_t nbytes = 0;
+        unsigned long long gpu = 0;
+    };
+    std::vector<resident_span> resident;
+    size_t cache_budget = 0;
+    size_t cache_used = 0;
 
     ~sm11_hvvram_state() {
         if (stats) {
             fprintf(stderr,
-                    "ggml-sm11 pager: blocks_staged=%llu bytes_staged=%llu prefetch_ops=%llu stall_ms=%.2f\n",
+                    "ggml-sm11 pager: blocks_staged=%llu bytes_staged=%llu prefetch_ops=%llu "
+                    "resident_hits=%llu cache_used=%zu stall_ms=%.2f\n",
                     (unsigned long long) blocks_staged, (unsigned long long) bytes_staged,
-                    (unsigned long long) prefetch_ops, stall_ms);
+                    (unsigned long long) prefetch_ops, (unsigned long long) resident_hits,
+                    cache_used, stall_ms);
         }
         if (cu) {
+            for (resident_span & s : resident) {
+                if (s.gpu) cu->cuMemFree(s.gpu);
+            }
+            resident.clear();
             if (scratch_f32) cu->cuMemFree(scratch_f32);
             if (accum) cu->cuMemFree(accum);
             if (arena) cu->cuMemFree(arena);
@@ -93,6 +112,8 @@ sm11_hvvram_state * sm11_hvvram_create(sm11_cuda_api * cu) {
     const int arena_mib = env_int("SM11_ARENA_MIB", 192);
     p->arena_bytes = sm11_dual_align_up((size_t) std::max(1, arena_mib) * 1024u * 1024u);
     p->scratch_bytes = sm11_dual_align_up(QK_K * sizeof(float));
+    const int cache_mib = env_int("SM11_HVVVRAM_CACHE_MIB", 64);
+    p->cache_budget = (size_t) std::max(0, cache_mib) * 1024u * 1024u;
 
     if (!p->enable) return p;
 
@@ -116,8 +137,17 @@ void sm11_hvvram_destroy(sm11_hvvram_state * p) {
     delete p;
 }
 
+bool sm11_buffer_is_hvvram(const ggml_backend_buffer * buffer) {
+    if (!buffer || !buffer->buft || !buffer->context) return false;
+    const char * n = buffer->buft->iface.get_name ? buffer->buft->iface.get_name(buffer->buft) : nullptr;
+    if (!n || strcmp(n, "SM11") != 0) return false;
+    auto * bctx = static_cast<const sm11_buffer_ctx *>(buffer->context);
+    return bctx->host_backed;
+}
+
 bool sm11_tensor_on_host(const ggml_tensor * t) {
     if (!t || !t->buffer || !t->buffer->buft) return true;
+    if (sm11_buffer_is_hvvram(t->buffer)) return true;
     if (t->buffer->buft->iface.is_host) {
         return t->buffer->buft->iface.is_host(t->buffer->buft);
     }
@@ -197,10 +227,52 @@ bool sm11_hvvram_reset_accum(sm11_hvvram_state * p) {
     return p->cu->cuMemcpyHtoD(p->accum, &z, sizeof(z)) == 0;
 }
 
+unsigned long long sm11_hvvram_resident(sm11_hvvram_state * p, const void * host, size_t nbytes) {
+    if (!p || !p->cu || !p->enable || !host || nbytes == 0) return 0;
+    const uintptr_t h = (uintptr_t) host;
+    for (const auto & s : p->resident) {
+        if (h >= s.host && h + nbytes <= s.host + s.nbytes) {
+            p->resident_hits++;
+            return s.gpu + (unsigned long long) (h - s.host);
+        }
+    }
+    const size_t aligned = sm11_dual_align_up(nbytes);
+    if (p->cache_budget == 0 || p->cache_used + aligned > p->cache_budget) return 0;
+    unsigned long long gpu = 0;
+    if (p->cu->cuMemAlloc(&gpu, aligned) != 0) return 0;
+    if (!sm11_hvvram_stage_block(p, host, nbytes, gpu, nullptr, 0)) {
+        p->cu->cuMemFree(gpu);
+        return 0;
+    }
+    p->resident.push_back({ h, nbytes, gpu });
+    p->cache_used += aligned;
+    return gpu;
+}
+
+void sm11_hvvram_drop_resident(sm11_hvvram_state * p, const void * host, size_t nbytes) {
+    if (!p || !host || nbytes == 0) return;
+    const uintptr_t h0 = (uintptr_t) host;
+    const uintptr_t h1 = h0 + nbytes;
+    for (size_t i = 0; i < p->resident.size(); ) {
+        const auto & s = p->resident[i];
+        const uintptr_t s1 = s.host + s.nbytes;
+        if (h0 < s1 && s.host < h1) {
+            if (p->cu && s.gpu) p->cu->cuMemFree(s.gpu);
+            const size_t aligned = sm11_dual_align_up(s.nbytes);
+            if (p->cache_used >= aligned) p->cache_used -= aligned;
+            else p->cache_used = 0;
+            p->resident.erase(p->resident.begin() + (long) i);
+        } else {
+            ++i;
+        }
+    }
+}
+
 unsigned long long sm11_hvvram_arena(sm11_hvvram_state * p) { return p ? p->arena : 0; }
 unsigned long long sm11_hvvram_accum(sm11_hvvram_state * p) { return p ? p->accum : 0; }
 unsigned long long sm11_hvvram_scratch_f32(sm11_hvvram_state * p) { return p ? p->scratch_f32 : 0; }
 size_t sm11_hvvram_arena_bytes(sm11_hvvram_state * p) { return p ? p->arena_bytes : 0; }
+size_t sm11_hvvram_cache_bytes(sm11_hvvram_state * p) { return p ? p->cache_used : 0; }
 
 void sm11_hvvram_note_weight_stream(const void * base, size_t nbytes) {
     advise_sequential(base, nbytes);

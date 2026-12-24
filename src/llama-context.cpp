@@ -16,6 +16,9 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -168,6 +171,75 @@ static const llm_fused_op_probe llm_fused_op_conv_2d_dw_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+static int g_trace_graph = 0;
+static int g_trace_node = 0;
+
+static double llama_trace_sum(const struct ggml_tensor * t) {
+    double sum = 0.0;
+    if (!t || !t->data || ggml_nelements(t) <= 0 || t->type != GGML_TYPE_F32) return 0.0;
+    std::vector<uint8_t> raw(ggml_nbytes(t));
+    ggml_backend_tensor_get(t, raw.data(), 0, raw.size());
+    for (int64_t i3 = 0; i3 < t->ne[3]; ++i3)
+    for (int64_t i2 = 0; i2 < t->ne[2]; ++i2)
+    for (int64_t i1 = 0; i1 < t->ne[1]; ++i1)
+    for (int64_t i0 = 0; i0 < t->ne[0]; ++i0) {
+        float v;
+        memcpy(&v, raw.data() + i0*t->nb[0] + i1*t->nb[1] + i2*t->nb[2] + i3*t->nb[3], 4);
+        sum += v;
+    }
+    return sum;
+}
+
+static bool llama_node_trace_cb(struct ggml_tensor * t, bool ask, void * user_data) {
+    (void) user_data;
+    if (ask) return true;
+    const char * path = getenv("LLAMA_NODE_TRACE_FILE");
+    FILE * f = fopen(path && path[0] ? path : "/tmp/lfm3-node-trace.log", "a");
+    if (!f) return true;
+    double sum = 0.0;
+    double absmax = 0.0;
+    const int64_t n = ggml_nelements(t);
+    if (t->data && n > 0 && t->type == GGML_TYPE_F32) {
+        std::vector<uint8_t> raw(ggml_nbytes(t));
+        ggml_backend_tensor_get(t, raw.data(), 0, raw.size());
+        for (int64_t i3 = 0; i3 < t->ne[3]; ++i3)
+        for (int64_t i2 = 0; i2 < t->ne[2]; ++i2)
+        for (int64_t i1 = 0; i1 < t->ne[1]; ++i1)
+        for (int64_t i0 = 0; i0 < t->ne[0]; ++i0) {
+            float v;
+            memcpy(&v, raw.data() + i0*t->nb[0] + i1*t->nb[1] + i2*t->nb[2] + i3*t->nb[3], 4);
+            sum += v;
+            double a = fabs((double) v);
+            if (a > absmax) absmax = a;
+        }
+    }
+    const char * bufname = t->buffer ? ggml_backend_buffer_name(t->buffer) : "-";
+    fprintf(f, "g=%d n=%d op=%s name=%s type=%s ne=%lld,%lld,%lld,%lld buf=%s sum=%.9g absmax=%.9g",
+            g_trace_graph, g_trace_node++, ggml_op_name(t->op), t->name, ggml_type_name(t->type),
+            (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2], (long long) t->ne[3],
+            bufname, sum, absmax);
+    fprintf(f, " dst=%p", t->data);
+    for (int s = 0; s < 2; ++s) {
+        const ggml_tensor * src = t->src[s];
+        if (!src) continue;
+        unsigned long long h = 1469598103934665603ULL;
+        const char * sbuf = src->buffer ? ggml_backend_buffer_name(src->buffer) : "";
+        const bool repack = sbuf && strstr(sbuf, "REPACK");
+        if (src->data && ggml_nbytes(src) > 0 && s == 0 && t->op == GGML_OP_MUL_MAT && !repack) {
+            std::vector<uint8_t> raw(ggml_nbytes(src));
+            ggml_backend_tensor_get(src, raw.data(), 0, raw.size());
+            for (uint8_t v : raw) { h ^= v; h *= 1099511628211ULL; }
+        }
+        fprintf(f, " s%d=%s/%s/%s/%.9g/h%llx/p%p", s, src->name,
+                src->buffer ? ggml_backend_buffer_name(src->buffer) : "-",
+                ggml_type_name(src->type),
+                llama_trace_sum(src), h, src->data);
+    }
+    fprintf(f, "\n");
+    fclose(f);
+    return true;
+}
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -242,6 +314,12 @@ llama_context::llama_context(
 
     cparams.cb_eval           = params.cb_eval;
     cparams.cb_eval_user_data = params.cb_eval_user_data;
+    if (const char * tr = getenv("LLAMA_NODE_TRACE")) {
+        if (tr[0] && tr[0] != '0') {
+            cparams.cb_eval = llama_node_trace_cb;
+            cparams.cb_eval_user_data = nullptr;
+        }
+    }
 
     cparams.ctx_other = nullptr;
 
@@ -1834,6 +1912,11 @@ void llama_context::layer_inp_dev_alloc() {
 
     layer_inp_dev_dev = model.dev_output();
     auto * buft = layer_inp_dev_dev ? ggml_backend_dev_buffer_type(layer_inp_dev_dev) : ggml_backend_cpu_buffer_type();
+    if (layer_inp_dev_dev && strcmp(ggml_backend_dev_name(layer_inp_dev_dev), "SM11") == 0) {
+        // CPU draft contexts cannot address SM11 buffers. Keep the shared feature rows host-visible.
+        auto * host_buft = ggml_backend_dev_host_buffer_type(layer_inp_dev_dev);
+        if (host_buft) buft = host_buft;
+    }
 
     buf_layer_inp_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_layer_inp_dev.get(), buft));
     if (!buf_layer_inp_dev) {
@@ -3512,6 +3595,10 @@ ggml_status llama_context::graph_compute(
 
     copy_experts.reset();
 
+    if (cparams.cb_eval == llama_node_trace_cb) {
+        g_trace_graph++;
+        g_trace_node = 0;
+    }
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
