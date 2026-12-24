@@ -11,6 +11,7 @@ struct sm11_cuda_api {
     int (* cuMemcpyDtoH)(void *, unsigned long long, size_t);
     int (* cuMemAlloc)(unsigned long long *, size_t);
     int (* cuMemFree)(unsigned long long);
+    int (* cuMemGetInfo)(size_t *, size_t *);
 };
 struct sm11_kernel_table;
 
@@ -59,6 +60,15 @@ bool sm11_hvvram_ahead_hit(sm11_hvvram_state * p, const void * host, size_t nbyt
 // Stage one predicted host weight into the ahead buffer. Replaces any previous span.
 bool sm11_hvvram_stage_ahead(sm11_hvvram_state * p, const void * host, size_t nbytes);
 void sm11_hvvram_ahead_clear(sm11_hvvram_state * p);
+// Pin a predicted host span until its CUDA copy finishes. No-op when predict-pin is off.
+bool sm11_hvvram_predict_hold(sm11_hvvram_state * p, const void * host, size_t nbytes);
+void sm11_hvvram_predict_release(sm11_hvvram_state * p, const void * host, size_t nbytes);
+void sm11_hvvram_predict_release_all(sm11_hvvram_state * p);
+// Replace the live predict window. Holds that leave the window are released.
+void sm11_hvvram_predict_window(sm11_hvvram_state * p,
+                                const void * const * hosts,
+                                const size_t * nbytes,
+                                int n);
 
 bool sm11_mul_mat_dispatch(sm11_exec_ctx * ctx, ggml_tensor * dst);
 

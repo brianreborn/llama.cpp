@@ -66,6 +66,8 @@ struct sm11_hvvram_state {
     bool                    timing_pad = false;
     int                     timing_pad_us = 0;
     bool                    stats = false;
+    bool                    predict_pin = false;
+    int                     predict_spans = 4;
 
     uint64_t blocks_staged = 0;
     uint64_t bytes_staged  = 0;
@@ -73,6 +75,8 @@ struct sm11_hvvram_state {
     uint64_t resident_hits = 0;
     uint64_t ahead_ops     = 0;
     uint64_t ahead_hits    = 0;
+    uint64_t predict_holds = 0;
+    uint64_t predict_reuses = 0;
     double   stall_ms      = 0;
 
     struct resident_span {
@@ -84,15 +88,28 @@ struct sm11_hvvram_state {
     size_t cache_budget = 0;
     size_t cache_used = 0;
 
+    struct predict_hold {
+        uintptr_t host = 0;
+        size_t nbytes = 0;
+        int tile_id = 0;
+    };
+    std::vector<predict_hold> holds;
+
     ~sm11_hvvram_state() {
+        for (predict_hold & h : holds) {
+            if (h.tile_id > 0) sm11_nvso_tile_unpin((uint32_t) h.tile_id);
+        }
+        holds.clear();
         if (stats) {
             fprintf(stderr,
                     "ggml-sm11 pager: blocks_staged=%llu bytes_staged=%llu prefetch_ops=%llu "
-                    "resident_hits=%llu cache_used=%zu stall_ms=%.2f ahead_ops=%llu ahead_hits=%llu\n",
+                    "resident_hits=%llu cache_used=%zu stall_ms=%.2f ahead_ops=%llu ahead_hits=%llu "
+                    "predict_holds=%llu predict_reuses=%llu\n",
                     (unsigned long long) blocks_staged, (unsigned long long) bytes_staged,
                     (unsigned long long) prefetch_ops, (unsigned long long) resident_hits,
                     cache_used, stall_ms,
-                    (unsigned long long) ahead_ops, (unsigned long long) ahead_hits);
+                    (unsigned long long) ahead_ops, (unsigned long long) ahead_hits,
+                    (unsigned long long) predict_holds, (unsigned long long) predict_reuses);
         }
         if (cu) {
             for (resident_span & s : resident) {
@@ -116,38 +133,90 @@ sm11_hvvram_state * sm11_hvvram_create(sm11_cuda_api * cu) {
     p->timing_pad = env_bool("SM11_PAGER_TIMING_PAD", false);
     p->timing_pad_us = env_int("SM11_PAGER_TIMING_PAD_US", 0);
     p->stats = env_bool("SM11_PAGER_STATS", env_bool("GGML_SM11_PAGER_STATS", false));
+    p->predict_pin = env_bool("SM11_PREDICT_PIN", false);
+    p->predict_spans = env_int("SM11_PREDICT_SPANS", 4);
+    if (p->predict_spans < 0) p->predict_spans = 0;
+    if (p->predict_spans > 16) p->predict_spans = 16;
 
-    const int arena_mib = env_int("SM11_ARENA_MIB", 192);
-    p->arena_bytes = sm11_dual_align_up((size_t) std::max(1, arena_mib) * 1024u * 1024u);
     p->scratch_bytes = sm11_dual_align_up(QK_K * sizeof(float));
     const int cache_mib = env_int("SM11_HVVVRAM_CACHE_MIB", 64);
     p->cache_budget = (size_t) std::max(0, cache_mib) * 1024u * 1024u;
+    const int ahead_mib = env_int("SM11_STREAM_AHEAD_MIB", 16);
+    if (ahead_mib > 0) {
+        p->ahead_bytes = sm11_dual_align_up((size_t) ahead_mib * 1024u * 1024u);
+    }
+
+    const char * arena_env = getenv("SM11_ARENA_MIB");
+    const bool arena_explicit = arena_env && *arena_env;
+    const bool from_free = env_bool("SM11_ARENA_FROM_FREE", false) && !arena_explicit;
+    int arena_mib = env_int("SM11_ARENA_MIB", 192);
+    if (arena_mib < 1) arena_mib = 1;
+    p->arena_bytes = sm11_dual_align_up((size_t) arena_mib * 1024u * 1024u);
 
     if (!p->enable) return p;
+
+    auto alloc_ahead_and_scratch = [&]() -> bool {
+        // One predicted MUL_MAT weight. LFM3 FFN tensors are ~10.3 MiB; 16 MiB covers them.
+        // Alloc failure leaves stream-ahead as host WILLNEED only.
+        if (p->ahead_bytes > 0) {
+            if (cu->cuMemAlloc(&p->ahead, p->ahead_bytes) != 0) {
+                p->ahead = 0;
+                p->ahead_bytes = 0;
+            }
+        }
+        if (cu->cuMemAlloc(&p->accum, sizeof(float)) != 0 ||
+            cu->cuMemAlloc(&p->scratch_f32, p->scratch_bytes) != 0) {
+            fprintf(stderr, "ggml-sm11 pager: cuMemAlloc scratch failed\n");
+            return false;
+        }
+        float z = 0.f;
+        cu->cuMemcpyHtoD(p->accum, &z, sizeof(z));
+        return true;
+    };
+
+    // The free-VRAM window is measured after the ahead slot and pager scratch,
+    // and it still leaves the resident-cache budget plus SM11_VRAM_RESERVE_MIB.
+    // An explicit SM11_ARENA_MIB wins. The sizer stays off unless requested.
+    if (from_free) {
+        if (!alloc_ahead_and_scratch()) {
+            delete p;
+            return nullptr;
+        }
+        size_t free_b = 0, total_b = 0;
+        const int reserve_mib = std::max(0, env_int("SM11_VRAM_RESERVE_MIB", 16));
+        const size_t reserve = (size_t) reserve_mib * 1024u * 1024u;
+        size_t window = 0;
+        if (cu->cuMemGetInfo && cu->cuMemGetInfo(&free_b, &total_b) == 0 && free_b > reserve) {
+            const size_t avail = free_b - reserve;
+            window = avail > p->cache_budget ? avail - p->cache_budget : avail;
+        } else {
+            // Query miss: G84 cannot take the 192 MiB library default.
+            window = 32u * 1024u * 1024u;
+        }
+        const size_t align = sm11_dual_align();
+        window = align ? (window / align) * align : window;
+        if (window < align) {
+            fprintf(stderr, "ggml-sm11 pager: free-VRAM window too small (free=%zu reserve=%zu cache=%zu)\n",
+                    free_b, reserve, p->cache_budget);
+            delete p;
+            return nullptr;
+        }
+        p->arena_bytes = window;
+        if (p->stats) {
+            fprintf(stderr, "ggml-sm11 pager: arena %zu bytes from free VRAM %zu\n",
+                    p->arena_bytes, free_b);
+        }
+    }
 
     if (cu->cuMemAlloc(&p->arena, p->arena_bytes) != 0) {
         fprintf(stderr, "ggml-sm11 pager: cuMemAlloc arena failed\n");
         delete p;
         return nullptr;
     }
-    // One predicted MUL_MAT weight. LFM3 FFN tensors are ~10.3 MiB; 16 MiB covers them.
-    // Alloc failure leaves stream-ahead as host WILLNEED only.
-    const int ahead_mib = env_int("SM11_STREAM_AHEAD_MIB", 16);
-    if (ahead_mib > 0) {
-        p->ahead_bytes = sm11_dual_align_up((size_t) ahead_mib * 1024u * 1024u);
-        if (cu->cuMemAlloc(&p->ahead, p->ahead_bytes) != 0) {
-            p->ahead = 0;
-            p->ahead_bytes = 0;
-        }
-    }
-    if (cu->cuMemAlloc(&p->accum, sizeof(float)) != 0 ||
-        cu->cuMemAlloc(&p->scratch_f32, p->scratch_bytes) != 0) {
-        fprintf(stderr, "ggml-sm11 pager: cuMemAlloc scratch failed\n");
+    if (!from_free && !alloc_ahead_and_scratch()) {
         delete p;
         return nullptr;
     }
-    float z = 0.f;
-    cu->cuMemcpyHtoD(p->accum, &z, sizeof(z));
     return p;
 }
 
@@ -206,6 +275,16 @@ static void prefetch_host(const void * ptr, size_t len) {
     }
 }
 
+static bool sm11_hvvram_predict_covers(sm11_hvvram_state * p, const void * host, size_t nbytes) {
+    if (!p || !p->predict_pin || !host || nbytes == 0) return false;
+    const uintptr_t h0 = (uintptr_t) host;
+    const uintptr_t h1 = h0 + nbytes;
+    for (const auto & hold : p->holds) {
+        if (h0 >= hold.host && h1 <= hold.host + hold.nbytes) return true;
+    }
+    return false;
+}
+
 bool sm11_hvvram_stage_block(sm11_hvvram_state * p,
                              const void * host_src,
                              size_t nbytes,
@@ -218,10 +297,16 @@ bool sm11_hvvram_stage_block(sm11_hvvram_state * p,
         fprintf(stderr, "ggml-sm11 pager: block %zu > arena %zu\n", nbytes, p->arena_bytes);
         return false;
     }
-    /* Pin OS-pager pages, account the tile, then CUDA H2D. nvso does not move bytes. */
+    /* Pin OS-pager pages, account the tile, then CUDA H2D. nvso does not move bytes.
+     * A predict hold that already covers this span stays wired until that span's copy ends. */
     int tile_id = 0;
-    if (nbytes <= 0xffffffffu) {
+    const bool held = sm11_hvvram_predict_covers(p, host_src, nbytes);
+    if (held) {
+        p->predict_reuses++;
+    } else if (nbytes <= 0xffffffffu) {
         tile_id = sm11_nvso_tile_pin((uint64_t) (uintptr_t) host_src, (uint32_t) nbytes, gpu_dst);
+    }
+    if (nbytes <= 0xffffffffu) {
         (void) sm11_nvso_post_h2d((uint64_t) (uintptr_t) host_src, gpu_dst, (uint32_t) nbytes);
     }
     if (p->cu->cuMemcpyHtoD(gpu_dst, host_src, nbytes) != 0) {
@@ -371,4 +456,71 @@ void sm11_hvvram_ahead_clear(sm11_hvvram_state * p) {
     if (!p) return;
     p->ahead_host = 0;
     p->ahead_nbytes = 0;
+}
+
+static constexpr size_t k_predict_tile_max = 64u * 1024u * 1024u;
+
+bool sm11_hvvram_predict_hold(sm11_hvvram_state * p, const void * host, size_t nbytes) {
+    if (!p || !p->predict_pin || !p->enable || !host || nbytes == 0) return false;
+    if (nbytes > k_predict_tile_max || nbytes > 0xffffffffu) return false;
+    if (sm11_hvvram_predict_covers(p, host, nbytes)) return true;
+    if ((int) p->holds.size() >= p->predict_spans) return false;
+    sm11_hvvram_willneed(host, nbytes);
+    const int tile_id = sm11_nvso_tile_pin((uint64_t) (uintptr_t) host, (uint32_t) nbytes, 0);
+    if (tile_id < 0) return false;
+    p->holds.push_back({ (uintptr_t) host, nbytes, tile_id });
+    p->predict_holds++;
+    return true;
+}
+
+void sm11_hvvram_predict_release(sm11_hvvram_state * p, const void * host, size_t nbytes) {
+    if (!p || !host || nbytes == 0) return;
+    const uintptr_t h = (uintptr_t) host;
+    for (size_t i = 0; i < p->holds.size(); ) {
+        const auto & hold = p->holds[i];
+        if (hold.host == h && hold.nbytes == nbytes) {
+            if (hold.tile_id > 0) sm11_nvso_tile_unpin((uint32_t) hold.tile_id);
+            p->holds.erase(p->holds.begin() + (long) i);
+        } else {
+            ++i;
+        }
+    }
+}
+
+void sm11_hvvram_predict_release_all(sm11_hvvram_state * p) {
+    if (!p) return;
+    for (auto & hold : p->holds) {
+        if (hold.tile_id > 0) sm11_nvso_tile_unpin((uint32_t) hold.tile_id);
+    }
+    p->holds.clear();
+}
+
+void sm11_hvvram_predict_window(sm11_hvvram_state * p,
+                                const void * const * hosts,
+                                const size_t * nbytes,
+                                int n) {
+    if (!p || !p->predict_pin) return;
+    if (n < 0) n = 0;
+    if (n > p->predict_spans) n = p->predict_spans;
+    for (size_t i = 0; i < p->holds.size(); ) {
+        bool keep = false;
+        for (int j = 0; j < n; ++j) {
+            if (hosts && nbytes && hosts[j] &&
+                p->holds[i].host == (uintptr_t) hosts[j] &&
+                p->holds[i].nbytes == nbytes[j]) {
+                keep = true;
+                break;
+            }
+        }
+        if (keep) {
+            ++i;
+        } else {
+            if (p->holds[i].tile_id > 0) sm11_nvso_tile_unpin((uint32_t) p->holds[i].tile_id);
+            p->holds.erase(p->holds.begin() + (long) i);
+        }
+    }
+    for (int j = 0; j < n; ++j) {
+        if (!hosts || !nbytes || !hosts[j] || nbytes[j] == 0) continue;
+        (void) sm11_hvvram_predict_hold(p, hosts[j], nbytes[j]);
+    }
 }

@@ -56,3 +56,16 @@ bool sm11_risky_stream_ahead() {
     return false;
 #endif
 }
+
+bool sm11_risky_reorder() {
+#if GGML_SM11_RISKY_REORDER
+    // Result-preserving reorder stays off until SM11-R020, Harness 5/6, and the
+    // matrix-bullets near-tie gate pass. Unset means off.
+    const char * e = getenv("SM11_REORDER");
+    if (!e || !*e) return false;
+    return strcmp(e, "0") != 0 && strcasecmp(e, "false") != 0 && strcasecmp(e, "off") != 0 &&
+           strcasecmp(e, "no") != 0;
+#else
+    return false;
+#endif
+}

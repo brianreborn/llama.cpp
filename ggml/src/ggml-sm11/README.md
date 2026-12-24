@@ -55,7 +55,11 @@ Host-backed MUL_MAT weights do not fit in G84 VRAM. The resident cache reuses sp
 |-----|---------|------|
 | `SM11_STREAM_AHEAD` | on | Set `0` to disable prediction |
 | `SM11_STREAM_AHEAD_MIB` | `16` | Ahead slot size. `0` keeps host `WILLNEED` only |
+| `SM11_ARENA_FROM_FREE` | off | Set `1` with `SM11_ARENA_MIB` unset to size the arena from free VRAM |
+| `SM11_PREDICT_PIN` | off | Set `1` to pin upcoming host weights through nvso |
+| `SM11_PREDICT_SPANS` | `4` | Predict-pin window size |
 | `SM11_GPU_MULMAT` | off | SM11 MUL_MAT stays off until this is `1` |
+| `SM11_REORDER` | off | Set `1` only after the SM11-R086 gate. Compile-out is `GGML_SM11_RISKY_REORDER`. |
 
 Pager stats (`SM11_PAGER_STATS=1`) print `ahead_ops` and `ahead_hits`.
 

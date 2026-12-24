@@ -25,6 +25,10 @@
 #define GGML_SM11_RISKY_STREAM_AHEAD 1
 #endif
 
+#ifndef GGML_SM11_RISKY_REORDER
+#define GGML_SM11_RISKY_REORDER 1
+#endif
+
 #ifdef __cplusplus
 
 bool sm11_risky_fence_coalesce();
@@ -32,5 +36,6 @@ bool sm11_risky_get_tensor_n();
 bool sm11_risky_set_rows_host_inplace();
 bool sm11_risky_get_rows_batch();
 bool sm11_risky_stream_ahead();
+bool sm11_risky_reorder();
 
 #endif

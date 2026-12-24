@@ -17,6 +17,7 @@ option(GGML_SM11_RISKY_GET_TENSOR_N "SM11: batched buffer get_tensor_n" ON)
 option(GGML_SM11_RISKY_SET_ROWS_HOST_INPLACE "SM11: SET_ROWS scatter on host HVVRAM" ON)
 option(GGML_SM11_RISKY_GET_ROWS_BATCH "SM11: packed GET_ROWS H2D / host dequant" ON)
 option(GGML_SM11_RISKY_STREAM_AHEAD "SM11: predict and stage the next HVVRAM weight" ON)
+option(GGML_SM11_RISKY_REORDER "SM11: result-preserving reorder of independent nodes" ON)
 
 macro(sm11_risky_def name opt)
     if (${opt})
@@ -41,6 +42,7 @@ if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     sm11_risky_def(GGML_SM11_RISKY_SET_ROWS_HOST_INPLACE GGML_SM11_RISKY_SET_ROWS_HOST_INPLACE)
     sm11_risky_def(GGML_SM11_RISKY_GET_ROWS_BATCH GGML_SM11_RISKY_GET_ROWS_BATCH)
     sm11_risky_def(GGML_SM11_RISKY_STREAM_AHEAD GGML_SM11_RISKY_STREAM_AHEAD)
+    sm11_risky_def(GGML_SM11_RISKY_REORDER GGML_SM11_RISKY_REORDER)
 else()
     ggml_add_backend_library(ggml-sm11
         ${SM11_SOURCES}
@@ -56,6 +58,7 @@ else()
     sm11_risky_def(GGML_SM11_RISKY_SET_ROWS_HOST_INPLACE GGML_SM11_RISKY_SET_ROWS_HOST_INPLACE)
     sm11_risky_def(GGML_SM11_RISKY_GET_ROWS_BATCH GGML_SM11_RISKY_GET_ROWS_BATCH)
     sm11_risky_def(GGML_SM11_RISKY_STREAM_AHEAD GGML_SM11_RISKY_STREAM_AHEAD)
+    sm11_risky_def(GGML_SM11_RISKY_REORDER GGML_SM11_RISKY_REORDER)
 endif()
 
 configure_file(

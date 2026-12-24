@@ -331,6 +331,7 @@ struct sm11_context {
             api.cuMemcpyDtoH = reinterpret_cast<int (*)(void *, unsigned long long, size_t)>(cu.cuMemcpyDtoH);
             api.cuMemAlloc   = reinterpret_cast<int (*)(unsigned long long *, size_t)>(cu.cuMemAlloc);
             api.cuMemFree    = reinterpret_cast<int (*)(unsigned long long)>(cu.cuMemFree);
+            api.cuMemGetInfo = reinterpret_cast<int (*)(size_t *, size_t *)>(cu.cuMemGetInfo);
             pager = sm11_hvvram_create(&api);
         }
         ready = true;
@@ -1853,6 +1854,99 @@ static void sm11_stream_ahead_after(sm11_context * sctx, const ggml_tensor * wt)
     sm11_stream_stage_weight(sctx, nxt.host, nxt.nbytes);
 }
 
+static const ggml_tensor * sm11_storage_root(const ggml_tensor * t) {
+    int guard = 0;
+    while (t && t->view_src && guard++ < 24) t = t->view_src;
+    return t;
+}
+
+static bool sm11_same_storage(const ggml_tensor * a, const ggml_tensor * b) {
+    if (!a || !b) return false;
+    if (a == b) return true;
+    const ggml_tensor * ra = sm11_storage_root(a);
+    const ggml_tensor * rb = sm11_storage_root(b);
+    return ra && rb && ra == rb;
+}
+
+static bool sm11_node_reads(const ggml_tensor * node, const ggml_tensor * written) {
+    if (!node || !written) return false;
+    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+        if (sm11_same_storage(node->src[s], written)) return true;
+    }
+    return false;
+}
+
+static bool sm11_node_writes(const ggml_tensor * node, const ggml_tensor * storage) {
+    if (!node || !storage) return false;
+    if (sm11_same_storage(node, storage)) return true;
+    // SET_ROWS updates the cache tensor named by src[0].
+    if (node->op == GGML_OP_SET_ROWS && sm11_same_storage(node->src[0], storage)) return true;
+    return false;
+}
+
+static bool sm11_nodes_independent(const ggml_tensor * a, const ggml_tensor * b) {
+    if (!a || !b || a == b) return false;
+    if (sm11_node_reads(b, a) || sm11_node_reads(a, b)) return false;
+    if (sm11_node_writes(a, b) || sm11_node_writes(b, a)) return false;
+    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+        if (a->src[s] && sm11_node_writes(b, a->src[s])) return false;
+        if (b->src[s] && sm11_node_writes(a, b->src[s])) return false;
+    }
+    return true;
+}
+
+static bool sm11_reorder_movable(const ggml_tensor * t) {
+    return t && (t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_GET_ROWS);
+}
+
+// Bubble independent MUL_MAT and GET_ROWS nodes left. Default off.
+static void sm11_reorder_graph(ggml_cgraph * cgraph) {
+    if (!sm11_risky_reorder() || !cgraph || cgraph->n_nodes < 2) return;
+    for (int i = 1; i < cgraph->n_nodes; ++i) {
+        if (!sm11_reorder_movable(cgraph->nodes[i])) continue;
+        int j = i;
+        while (j > 0 && sm11_nodes_independent(cgraph->nodes[j - 1], cgraph->nodes[j])) {
+            ggml_tensor * tmp = cgraph->nodes[j - 1];
+            cgraph->nodes[j - 1] = cgraph->nodes[j];
+            cgraph->nodes[j] = tmp;
+            --j;
+        }
+    }
+}
+
+// Pin the next host immutable weights the graph will read. Default off.
+static void sm11_predict_ahead(sm11_context * sctx, ggml_cgraph * cgraph, int from) {
+    if (!sctx || !sctx->pager || !cgraph) return;
+    const char * pin = getenv("SM11_PREDICT_PIN");
+    if (!pin || !*pin || strcmp(pin, "0") == 0 || strcasecmp(pin, "false") == 0 ||
+        strcasecmp(pin, "no") == 0 || strcasecmp(pin, "off") == 0) {
+        return;
+    }
+    const void * hosts[16];
+    size_t spans[16];
+    int n = 0;
+    const int last = std::min(cgraph->n_nodes, from + 512);
+    for (int j = from; j < last && n < 16; ++j) {
+        ggml_tensor * node = cgraph->nodes[j];
+        if (!node) continue;
+        for (int s = 0; s < GGML_MAX_SRC && n < 16; ++s) {
+            const ggml_tensor * src = node->src[s];
+            if (!src || !src->data || !sm11_tensor_on_host(src) || !sm11_tensor_immutable_weight(src)) continue;
+            const size_t nb = ggml_nbytes(src);
+            if (nb == 0 || nb > 64u * 1024u * 1024u) continue;
+            bool seen = false;
+            for (int k = 0; k < n; ++k) {
+                if (hosts[k] == src->data && spans[k] == nb) { seen = true; break; }
+            }
+            if (seen) continue;
+            hosts[n] = src->data;
+            spans[n] = nb;
+            ++n;
+        }
+    }
+    sm11_hvvram_predict_window(sctx->pager, hosts, spans, n);
+}
+
 static void sm11_stream_ahead_graph(sm11_context * sctx, ggml_cgraph * cgraph, int from) {
     if (!sm11_risky_stream_ahead() || !sctx || !cgraph) return;
     for (int j = from; j < cgraph->n_nodes; ++j) {
@@ -3319,7 +3413,10 @@ static enum ggml_status sm11_backend_graph_compute(ggml_backend_t backend, ggml_
         const double enter = sm11_time_ms();
         if (g_sm11_prof_last_end > 0) g_sm11_prof_outside += enter - g_sm11_prof_last_end;
     }
+    // Result-preserving reorder stays off until the SM11-R086 gate passes.
+    sm11_reorder_graph(cgraph);
     // Move the first host MUL_MAT weight before the graph asks for it.
+    sm11_predict_ahead(sctx, cgraph, 0);
     sm11_stream_ahead_graph(sctx, cgraph, 0);
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         ggml_tensor * node = cgraph->nodes[i];
@@ -3336,10 +3433,14 @@ static enum ggml_status sm11_backend_graph_compute(ggml_backend_t backend, ggml_
         };
         if (sm11_dispatch_node(sctx, node)) {
             account(node->op == GGML_OP_SET_ROWS);
+            sm11_predict_ahead(sctx, cgraph, i + 1);
             if (node->op == GGML_OP_MUL_MAT) sm11_stream_ahead_graph(sctx, cgraph, i + 1);
             continue;
         }
-        if (!sctx->fence()) return GGML_STATUS_FAILED;
+        if (!sctx->fence()) {
+            sm11_hvvram_predict_release_all(sctx->pager);
+            return GGML_STATUS_FAILED;
+        }
         g_fallback_sctx = sctx;
         const bool dst_dev = node->data && sm11_tensor_data_on_device(node);
         const bool s0_dev = node->src[0] && sm11_tensor_data_on_device(node->src[0]);
@@ -3356,17 +3457,22 @@ static enum ggml_status sm11_backend_graph_compute(ggml_backend_t backend, ggml_
         if (!sm11_host_fallback(node, dst_dev, s0_dev, s1_dev, sm11_fallback_dtoh, sm11_fallback_htod)) {
             fprintf(stderr, "ggml-sm11: unsupported op %s and host fallback failed\n",
                     ggml_op_name(node->op));
+            sm11_hvvram_predict_release_all(sctx->pager);
             return GGML_STATUS_FAILED;
         }
         account(true);
+        sm11_predict_ahead(sctx, cgraph, i + 1);
     }
     if (prof) {
         g_sm11_prof_graphs += 1;
         if (g_sm11_prof_graphs % 4 == 0) sm11_profile_dump();
         g_sm11_prof_last_end = sm11_time_ms();
     }
+    sm11_predict_ahead(sctx, cgraph, 0);
     sm11_stream_ahead_graph(sctx, cgraph, 0);
-    return sctx->fence() ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+    const bool fenced = sctx->fence();
+    sm11_hvvram_predict_release_all(sctx->pager);
+    return fenced ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
 }
 
 static struct ggml_backend_i g_sm11_backend_i = {
