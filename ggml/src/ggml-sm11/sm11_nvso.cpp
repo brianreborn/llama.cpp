@@ -164,6 +164,8 @@ int sm11_nvso_ensure(void) {
     creq.flags = NVSO_DOM_PRIVATE;
     rc = ioctl(g_nvso.fd, NVSO_DOMAIN_CREATE, &creq);
     if (rc < 0 || creq.status != 0) {
+        fprintf(stderr, "ggml-sm11 nvso: DOMAIN_CREATE failed (ioctl=%d status=%u errno=%s)\n",
+                rc, creq.status, strerror(errno));
         close(g_nvso.fd);
         g_nvso.fd = -1;
         return -1;
@@ -174,11 +176,16 @@ int sm11_nvso_ensure(void) {
     qreq.domain_id = g_nvso.domain_id;
     qreq.geom.queue_id = 1;
     qreq.geom.depth = 64;
+    /* Kernel rejects sq_entry_bytes == 0. Match nvsoctl soft geometry. */
+    qreq.geom.sq_entry_bytes = 64;
+    qreq.geom.cq_entry_bytes = 16;
     qreq.geom.raw_lba_count = getenv("NVSO_LBA_COUNT")
         ? (uint64_t) strtoull(getenv("NVSO_LBA_COUNT"), NULL, 0)
         : 1024 * 1024;
     rc = ioctl(g_nvso.fd, NVSSD_QUEUE_EXPORT, &qreq);
     if (rc < 0 || qreq.status != 0) {
+        fprintf(stderr, "ggml-sm11 nvso: QUEUE_EXPORT failed (ioctl=%d status=%u errno=%s)\n",
+                rc, qreq.status, strerror(errno));
         close(g_nvso.fd);
         g_nvso.fd = -1;
         return -1;
@@ -191,6 +198,8 @@ int sm11_nvso_ensure(void) {
     mreq.size = 0x10000000ULL;
     rc = ioctl(g_nvso.fd, NVSO_MAP, &mreq);
     if (rc < 0 || mreq.status != 0) {
+        fprintf(stderr, "ggml-sm11 nvso: MAP failed (ioctl=%d status=%u errno=%s)\n",
+                rc, mreq.status, strerror(errno));
         close(g_nvso.fd);
         g_nvso.fd = -1;
         return -1;
