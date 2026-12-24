@@ -110,10 +110,17 @@ int main(int argc, char ** argv) {
     int maj = 0, min = 0; CK(p_cuDeviceComputeCapability(&maj, &min, dev));
     printf("Found CUDA Device 0/%d: %s (sm_%d%d)\n", ndev, name, maj, min);
     fflush(stdout);
+    unsigned ctx_flags = 4u;
+    if (const char * ef = getenv("SM11_CTX_FLAGS")) {
+        ctx_flags = (unsigned) strtoul(ef, nullptr, 0);
+    }
     CUcontext ctx = nullptr;
-    CUresult cr = p_cuCtxCreate(&ctx, 0, dev);
-    if (cr != 0) {
-        fprintf(stderr, "cuCtxCreate_v2(flags=0) -> %d; trying flags=4 (MAP_HOST)\n", cr);
+    CUresult cr = p_cuCtxCreate(&ctx, ctx_flags, dev);
+    if (cr != 0 && ctx_flags != 0) {
+        fprintf(stderr, "cuCtxCreate_v2(flags=%u) -> %d; trying flags=0\n", ctx_flags, cr);
+        cr = p_cuCtxCreate(&ctx, 0, dev);
+    } else if (cr != 0) {
+        fprintf(stderr, "cuCtxCreate_v2(flags=0) -> %d; trying flags=4\n", cr);
         cr = p_cuCtxCreate(&ctx, 4, dev);
     }
     if (cr != 0) {
@@ -271,8 +278,10 @@ int main(int argc, char ** argv) {
     CUdeviceptr dpos = 0; CK(p_cuMemAlloc(&dpos, pos.size() * 4));
     CK(p_cuMemcpyHtoD(dpos, pos.data(), pos.size() * 4));
     unsigned n_dims = 32, ne0 = 32, ne1 = 2, ne2 = 2; float fb = 10000.0f, fs = 1.0f;
+    float attn_factor = 1.0f; unsigned n_offs = 0;
     CK(p_cuModuleGetFunction(&fn, mod, "sm11_rope_f32"));
-    { void * args[] = { &dout, &da, &dpos, &n_dims, &ne0, &ne1, &ne2, &fb, &fs }; CK(p_cuLaunchKernel(fn, ne1, ne2, 1, 32, 1, 1, 0, nullptr, args, nullptr)); }
+    CUdeviceptr dfreq = 0;
+    { void * args[] = { &dout, &da, &dpos, &n_dims, &ne0, &ne1, &ne2, &fb, &fs, &dfreq, &attn_factor, &n_offs }; CK(p_cuLaunchKernel(fn, ne1, ne2, 1, 32, 1, 1, 0, nullptr, args, nullptr)); }
     CK(p_cuMemcpyDtoH(out.data(), dout, N * 4));
     for (unsigned t = 0; t < ne2; ++t) {
         for (unsigned hh = 0; hh < ne1; ++hh) {
@@ -293,7 +302,7 @@ int main(int argc, char ** argv) {
     unsigned K = 32, M = 4, NB = 2;
     std::vector<float> y_out(M * NB), y_ref(M * NB);
     CK(p_cuModuleGetFunction(&fn, mod, "sm11_mul_mat_f32"));
-    { void * args[] = { &dout, &da, &db, &K, &M, &NB }; CK(p_cuLaunchKernel(fn, M, NB, 1, 128, 1, 1, 0, nullptr, args, nullptr)); }
+    { void * args[] = { &dout, &da, &db, &K, &M, &NB, &M }; CK(p_cuLaunchKernel(fn, M, NB, 1, 128, 1, 1, 0, nullptr, args, nullptr)); }
     CK(p_cuMemcpyDtoH(y_out.data(), dout, M * NB * 4));
     for (unsigned nn = 0; nn < NB; ++nn)
         for (unsigned mm = 0; mm < M; ++mm) {
@@ -318,7 +327,7 @@ int main(int argc, char ** argv) {
     CUdeviceptr dwq4 = 0; CK(p_cuMemAlloc(&dwq4, wq4.size()));
     CK(p_cuMemcpyHtoD(dwq4, wq4.data(), wq4.size()));
     CK(p_cuModuleGetFunction(&fn, mod, "sm11_mul_mat_q4_0"));
-    { void * args[] = { &dout, &dwq4, &db, &K, &M, &NB }; CK(p_cuLaunchKernel(fn, M, NB, 1, 128, 1, 1, 0, nullptr, args, nullptr)); }
+    { void * args[] = { &dout, &dwq4, &db, &K, &M, &NB, &M }; CK(p_cuLaunchKernel(fn, M, NB, 1, 128, 1, 1, 0, nullptr, args, nullptr)); }
     CK(p_cuMemcpyDtoH(y_out.data(), dout, M * NB * 4));
     for (unsigned nn = 0; nn < NB; ++nn)
         for (unsigned mm = 0; mm < M; ++mm) {
@@ -349,7 +358,7 @@ int main(int argc, char ** argv) {
     CUdeviceptr dwq8 = 0; CK(p_cuMemAlloc(&dwq8, wq8.size()));
     CK(p_cuMemcpyHtoD(dwq8, wq8.data(), wq8.size()));
     CK(p_cuModuleGetFunction(&fn, mod, "sm11_mul_mat_q8_0"));
-    { void * args[] = { &dout, &dwq8, &db, &K, &M, &NB }; CK(p_cuLaunchKernel(fn, M, NB, 1, 128, 1, 1, 0, nullptr, args, nullptr)); }
+    { void * args[] = { &dout, &dwq8, &db, &K, &M, &NB, &M }; CK(p_cuLaunchKernel(fn, M, NB, 1, 128, 1, 1, 0, nullptr, args, nullptr)); }
     CK(p_cuMemcpyDtoH(y_out.data(), dout, M * NB * 4));
     for (unsigned nn = 0; nn < NB; ++nn)
         for (unsigned mm = 0; mm < M; ++mm) {

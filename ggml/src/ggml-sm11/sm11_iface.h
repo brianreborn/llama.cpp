@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ggml.h"
+#include "ggml-backend.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -28,6 +29,7 @@ void sm11_hvvram_destroy(sm11_hvvram_state * p);
 
 bool sm11_tensor_on_host(const ggml_tensor * t);
 bool sm11_tensor_on_sm11_device(const ggml_tensor * t);
+bool sm11_buffer_is_hvvram(const ggml_backend_buffer * buffer);
 
 bool sm11_hvvram_stage_block(sm11_hvvram_state * p,
                              const void * host_src,
@@ -35,8 +37,12 @@ bool sm11_hvvram_stage_block(sm11_hvvram_state * p,
                              unsigned long long gpu_dst,
                              const void * prefetch_next,
                              size_t prefetch_nbytes);
+// Keep a touched host span resident on the GPU. Unused pages/rows stay unmapped.
+unsigned long long sm11_hvvram_resident(sm11_hvvram_state * p, const void * host, size_t nbytes);
+void sm11_hvvram_drop_resident(sm11_hvvram_state * p, const void * host, size_t nbytes);
 unsigned long long sm11_hvvram_arena(sm11_hvvram_state * p);
 size_t sm11_hvvram_arena_bytes(sm11_hvvram_state * p);
+size_t sm11_hvvram_cache_bytes(sm11_hvvram_state * p);
 void sm11_hvvram_note_weight_stream(const void * base, size_t nbytes);
 
 bool sm11_mul_mat_dispatch(sm11_exec_ctx * ctx, ggml_tensor * dst);

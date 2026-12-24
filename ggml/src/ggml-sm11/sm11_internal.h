@@ -30,11 +30,21 @@ struct sm11_context {
     bool launch(CUfunction fn, unsigned gx, unsigned gy, unsigned bx, void ** args);
 };
 
+struct sm11_buffer_ctx {
+    void * sctx = nullptr;
+    unsigned long long ptr = 0;
+    void * host = nullptr;
+    size_t size = 0;
+    bool host_backed = false;
+    void * map = nullptr;
+    size_t map_size = 0;
+    size_t n_guard = 0;
+    size_t * guard_off = nullptr;
+    size_t * guard_len = nullptr;
+};
+
 bool sm11_tensor_on_sm11_device(const ggml_tensor * t);
 bool sm11_tensor_on_host(const ggml_tensor * t);
-
-bool sm11_supports_op_impl(const ggml_tensor * op);
-bool sm11_dispatch_mul_mat(sm11_context * sctx, ggml_tensor * node);
-bool sm11_dispatch_node(sm11_context * sctx, ggml_tensor * node);
+bool sm11_buffer_is_hvvram(const ggml_backend_buffer * buffer);
 
 #endif

@@ -1,8 +1,10 @@
 #include "sm11_host.h"
 
+#include "sm11_iface.h"
 #include "ggml.h"
 #include "ggml-impl.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -131,26 +133,232 @@ void sm11_dequant_q6_K_host(const void * src, float * dst, int64_t n) {
     }
 }
 
-static bool tensor_host_f32(const ggml_tensor * t, std::vector<float> & out, bool device,
-                            int (*dtoh)(void *, unsigned long long, size_t)) {
-    const size_t n = (size_t) ggml_nelements(t);
-    out.resize(n);
-    if (t->type != GGML_TYPE_F32) return false;
+static bool tensor_has_data(const ggml_tensor * t) {
+    return t && t->data;
+}
+
+static bool copy_span(void * dst, const ggml_tensor * t, bool device,
+                      int (*dtoh)(void *, unsigned long long, size_t),
+                      int (*htod)(unsigned long long, const void *, size_t),
+                      bool to_host) {
+    if (!tensor_has_data(t) || !dst) return false;
+    const size_t nb = ggml_nbytes(t);
     if (!device) {
-        memcpy(out.data(), t->data, n * sizeof(float));
+        if (to_host) memcpy(dst, t->data, nb);
+        else memcpy(t->data, dst, nb);
         return true;
     }
-    return dtoh && dtoh(out.data(), (unsigned long long) (uintptr_t) t->data, n * sizeof(float)) == 0;
+    if (to_host) return dtoh && dtoh(dst, (unsigned long long) (uintptr_t) t->data, nb) == 0;
+    return htod && htod((unsigned long long) (uintptr_t) t->data, dst, nb) == 0;
+}
+
+static bool gather_f32(const ggml_tensor * t, std::vector<float> & out, bool device,
+                       int (*dtoh)(void *, unsigned long long, size_t),
+                       int (*htod)(unsigned long long, const void *, size_t)) {
+    if (!tensor_has_data(t) || t->type != GGML_TYPE_F32) return false;
+    const size_t n = (size_t) ggml_nelements(t);
+    out.resize(n);
+    if (ggml_is_contiguous(t)) {
+        if (!device) {
+            memcpy(out.data(), t->data, n * sizeof(float));
+            return true;
+        }
+        return dtoh && dtoh(out.data(), (unsigned long long) (uintptr_t) t->data, n * sizeof(float)) == 0;
+    }
+    std::vector<uint8_t> span(ggml_nbytes(t));
+    if (!copy_span(span.data(), t, device, dtoh, htod, true)) return false;
+    size_t k = 0;
+    for (int64_t i3 = 0; i3 < t->ne[3]; ++i3) {
+        for (int64_t i2 = 0; i2 < t->ne[2]; ++i2) {
+            for (int64_t i1 = 0; i1 < t->ne[1]; ++i1) {
+                for (int64_t i0 = 0; i0 < t->ne[0]; ++i0) {
+                    const size_t off = (size_t) (i0 * t->nb[0] + i1 * t->nb[1] + i2 * t->nb[2] + i3 * t->nb[3]);
+                    memcpy(&out[k++], span.data() + off, sizeof(float));
+                }
+            }
+        }
+    }
+    return true;
+}
+
+static bool scatter_f32(ggml_tensor * t, const std::vector<float> & in, bool device,
+                        int (*dtoh)(void *, unsigned long long, size_t),
+                        int (*htod)(unsigned long long, const void *, size_t)) {
+    if (!tensor_has_data(t) || t->type != GGML_TYPE_F32) return false;
+    if (ggml_is_contiguous(t)) {
+        if (!device) {
+            memcpy(t->data, in.data(), in.size() * sizeof(float));
+            return true;
+        }
+        return htod && htod((unsigned long long) (uintptr_t) t->data, in.data(), in.size() * sizeof(float)) == 0;
+    }
+    std::vector<uint8_t> span(ggml_nbytes(t));
+    if (!copy_span(span.data(), t, device, dtoh, htod, true)) return false;
+    size_t k = 0;
+    for (int64_t i3 = 0; i3 < t->ne[3]; ++i3) {
+        for (int64_t i2 = 0; i2 < t->ne[2]; ++i2) {
+            for (int64_t i1 = 0; i1 < t->ne[1]; ++i1) {
+                for (int64_t i0 = 0; i0 < t->ne[0]; ++i0) {
+                    const size_t off = (size_t) (i0 * t->nb[0] + i1 * t->nb[1] + i2 * t->nb[2] + i3 * t->nb[3]);
+                    memcpy(span.data() + off, &in[k++], sizeof(float));
+                }
+            }
+        }
+    }
+    return copy_span(span.data(), t, device, dtoh, htod, false);
+}
+
+static bool tensor_host_f32(const ggml_tensor * t, std::vector<float> & out, bool device,
+                            int (*dtoh)(void *, unsigned long long, size_t)) {
+    return gather_f32(t, out, device, dtoh, nullptr);
 }
 
 bool sm11_host_fallback(ggml_tensor * node, bool dst_dev, bool s0_dev, bool s1_dev,
                         int (*dtoh)(void *, unsigned long long, size_t),
                         int (*htod)(unsigned long long, const void *, size_t)) {
     if (!node) return false;
+    if (ggml_nelements(node) == 0) return true;
+    auto blob = [&](const ggml_tensor * t, bool dev, std::vector<uint8_t> & out) -> bool {
+        if (!tensor_has_data(t)) return false;
+        out.resize(ggml_nbytes(t));
+        return copy_span(out.data(), t, dev, dtoh, htod, true);
+    };
+    auto blob_out = [&](bool dev, const std::vector<uint8_t> & in) -> bool {
+        if (!tensor_has_data(node) || in.size() != ggml_nbytes(node)) return false;
+        return copy_span(const_cast<uint8_t *>(in.data()), node, dev, dtoh, htod, false);
+    };
+    if (node->op == GGML_OP_ARANGE && node->type == GGML_TYPE_F32 && ggml_is_contiguous(node)) {
+        float start = 0.f, stop = 0.f, step = 1.f;
+        memcpy(&start, node->op_params, sizeof(float));
+        memcpy(&stop, static_cast<const char *>(static_cast<const void *>(node->op_params)) + sizeof(float),
+               sizeof(float));
+        memcpy(&step, static_cast<const char *>(static_cast<const void *>(node->op_params)) + 2 * sizeof(float),
+               sizeof(float));
+        const int64_t steps = (int64_t) std::ceil((stop - start) / step);
+        if (steps != ggml_nelements(node)) return false;
+        std::vector<float> y((size_t) steps);
+        for (int64_t i = 0; i < steps; ++i) y[(size_t) i] = start + step * (float) i;
+        return scatter_f32(node, y, dst_dev, dtoh, htod);
+    }
+    if ((node->op == GGML_OP_CPY || node->op == GGML_OP_CONT || node->op == GGML_OP_DUP) &&
+        node->src[0] && node->src[0]->type == GGML_TYPE_F32 && node->type == GGML_TYPE_I32) {
+        std::vector<float> x;
+        if (!gather_f32(node->src[0], x, s0_dev, dtoh, htod)) return false;
+        std::vector<uint8_t> out(ggml_nbytes(node));
+        int32_t * d = reinterpret_cast<int32_t *>(out.data());
+        for (size_t i = 0; i < x.size(); ++i) d[i] = (int32_t) x[i];
+        return blob_out(dst_dev, out);
+    }
+    if ((node->op == GGML_OP_CPY || node->op == GGML_OP_CONT || node->op == GGML_OP_DUP) &&
+        node->src[0] && node->src[0]->type == node->type) {
+        if (node->type == GGML_TYPE_F32) {
+            std::vector<float> vals;
+            return gather_f32(node->src[0], vals, s0_dev, dtoh, htod) &&
+                   scatter_f32(node, vals, dst_dev, dtoh, htod);
+        }
+        if (!tensor_has_data(node->src[0]) || !tensor_has_data(node)) return false;
+        if (ggml_is_contiguous(node->src[0]) && ggml_is_contiguous(node) &&
+            ggml_nbytes(node->src[0]) == ggml_nbytes(node)) {
+            std::vector<uint8_t> buf;
+            return blob(node->src[0], s0_dev, buf) && blob_out(dst_dev, buf);
+        }
+        return false;
+    }
+    if (node->op == GGML_OP_SET_ROWS && node->src[0] && node->src[1] &&
+        (node->src[1]->type == GGML_TYPE_I32 || node->src[1]->type == GGML_TYPE_I64)) {
+        const ggml_tensor * src0 = node->src[0];
+        const ggml_tensor * src1 = node->src[1];
+        const bool f32_dst = node->type == GGML_TYPE_F32 && src0->type == GGML_TYPE_F32;
+        const bool f16_dst = node->type == GGML_TYPE_F16 &&
+                             (src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_F32);
+        if (!f32_dst && !f16_dst) return false;
+        std::vector<uint8_t> s0b, s1b, db;
+        const bool in_place = sm11_tensor_on_host(node) && sm11_tensor_on_host(src0) &&
+                              sm11_tensor_on_host(src1);
+        if (!in_place) {
+            if (!blob(src0, s0_dev, s0b) || !blob(src1, s1_dev, s1b) || !blob(node, dst_dev, db)) {
+                return false;
+            }
+        } else if (!tensor_has_data(src0) || !tensor_has_data(src1) || !tensor_has_data(node)) {
+            return false;
+        }
+        const char * s0 = in_place ? (const char *) src0->data : (const char *) s0b.data();
+        const char * idx = in_place ? (const char *) src1->data : (const char *) s1b.data();
+        char * dd = in_place ? (char *) node->data : (char *) db.data();
+        const int64_t nc = src0->ne[0];
+        const int64_t nr = src0->ne[1];
+        auto row_index = [&](int64_t i, int64_t i11, int64_t i12) -> int64_t {
+            if (src1->type == GGML_TYPE_I32) {
+                return *reinterpret_cast<const int32_t *>(
+                    idx + i * src1->nb[0] + i11 * src1->nb[1] + i12 * src1->nb[2]);
+            }
+            return *reinterpret_cast<const int64_t *>(
+                idx + i * src1->nb[0] + i11 * src1->nb[1] + i12 * src1->nb[2]);
+        };
+        for (int64_t i03 = 0; i03 < node->ne[3]; ++i03) {
+            for (int64_t i02 = 0; i02 < node->ne[2]; ++i02) {
+                for (int64_t i = 0; i < nr; ++i) {
+                    const int64_t i12 = i03 % src1->ne[2];
+                    const int64_t i11 = i02 % src1->ne[1];
+                    const int64_t i1 = row_index(i, i11, i12);
+                    if (i1 < 0 || i1 >= node->ne[1]) {
+                        fprintf(stderr,
+                                "ggml-sm11: SET_ROWS host bounds i1=%lld ne1=%lld dst=%s src1=%s\n",
+                                (long long) i1, (long long) node->ne[1],
+                                node->name, src1->name);
+                        return false;
+                    }
+                    if (f32_dst) {
+                        const size_t rs = (size_t) nc * sizeof(float);
+                        memcpy(dd + i1 * node->nb[1] + i02 * node->nb[2] + i03 * node->nb[3],
+                               s0 + i * src0->nb[1] + i02 * src0->nb[2] + i03 * src0->nb[3],
+                               rs);
+                    } else if (src0->type == GGML_TYPE_F16) {
+                        const size_t rs = (size_t) nc * sizeof(ggml_fp16_t);
+                        memcpy(dd + i1 * node->nb[1] + i02 * node->nb[2] + i03 * node->nb[3],
+                               s0 + i * src0->nb[1] + i02 * src0->nb[2] + i03 * src0->nb[3],
+                               rs);
+                    } else {
+                        const float * in = reinterpret_cast<const float *>(
+                            s0 + i * src0->nb[1] + i02 * src0->nb[2] + i03 * src0->nb[3]);
+                        ggml_fp16_t * out = reinterpret_cast<ggml_fp16_t *>(
+                            dd + i1 * node->nb[1] + i02 * node->nb[2] + i03 * node->nb[3]);
+                        for (int64_t j = 0; j < nc; ++j) out[j] = ggml_fp32_to_fp16(in[j]);
+                    }
+                }
+            }
+        }
+        if (in_place) return true;
+        if (!tensor_has_data(node)) return false;
+        if (!dst_dev) {
+            memcpy(node->data, db.data(), db.size());
+            return true;
+        }
+        return htod && htod((unsigned long long) (uintptr_t) node->data, db.data(), db.size()) == 0;
+    }
+    if (node->op == GGML_OP_GET_ROWS && node->src[0] && node->src[1] &&
+        node->type == GGML_TYPE_F32 && node->src[1]->type == GGML_TYPE_I32) {
+        const ggml_tensor * src0 = node->src[0];
+        const ggml_tensor * src1 = node->src[1];
+        std::vector<uint8_t> s0b, s1b;
+        if (!blob(src0, s0_dev, s0b) || !blob(src1, s1_dev, s1b)) return false;
+        std::vector<float> y((size_t) ggml_nelements(node));
+        const int64_t nc = src0->ne[0];
+        size_t k = 0;
+        for (int64_t i1 = 0; i1 < node->ne[1]; ++i1) {
+            const int32_t row = *reinterpret_cast<const int32_t *>(s1b.data() + i1 * src1->nb[1]);
+            if (row < 0 || row >= src0->ne[1]) return false;
+            if (src0->type == GGML_TYPE_F32) {
+                memcpy(y.data() + k, s0b.data() + row * src0->nb[1], (size_t) nc * sizeof(float));
+                k += (size_t) nc;
+            } else {
+                return false;
+            }
+        }
+        return scatter_f32(node, y, dst_dev, dtoh, htod);
+    }
     auto copy_out = [&](const std::vector<float> & y) -> bool {
-        if (dst_dev) return htod && htod((unsigned long long) (uintptr_t) node->data, y.data(), y.size() * 4) == 0;
-        memcpy(node->data, y.data(), y.size() * 4);
-        return true;
+        return scatter_f32(node, y, dst_dev, dtoh, htod);
     };
 
     if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID) {
@@ -198,6 +406,7 @@ bool sm11_host_fallback(ggml_tensor * node, bool dst_dev, bool s0_dev, bool s1_d
             else if (w->type == GGML_TYPE_Q6_K) sm11_dequant_q6_K_host(raw, wf.data(), k * m);
             else sm11_dequant_q4_K_host(raw, wf.data(), k * m);
         };
+        if (!tensor_has_data(w) || !tensor_has_data(x)) return false;
         if (s0_dev) {
             std::vector<uint8_t> raw(ggml_nbytes(w));
             if (!dtoh || dtoh(raw.data(), (unsigned long long) (uintptr_t) w->data, raw.size()) != 0) return false;
@@ -215,6 +424,18 @@ bool sm11_host_fallback(ggml_tensor * node, bool dst_dev, bool s0_dev, bool s1_d
                 y[(size_t) (j * m + i)] = sum;
             }
         }
+        return copy_out(y);
+    }
+    if (node->op == GGML_OP_SCALE && node->src[0] && node->src[0]->type == GGML_TYPE_F32 &&
+        node->type == GGML_TYPE_F32) {
+        float s = 1.f, b = 0.f;
+        memcpy(&s, node->op_params, sizeof(float));
+        memcpy(&b, static_cast<const char *>(static_cast<const void *>(node->op_params)) + sizeof(float),
+               sizeof(float));
+        std::vector<float> x, y;
+        if (!tensor_host_f32(node->src[0], x, s0_dev, dtoh)) return false;
+        y.resize(x.size());
+        for (size_t i = 0; i < x.size(); ++i) y[i] = x[i] * s + b;
         return copy_out(y);
     }
     if (node->op == GGML_OP_SUB || node->op == GGML_OP_ADD || node->op == GGML_OP_MUL) {
