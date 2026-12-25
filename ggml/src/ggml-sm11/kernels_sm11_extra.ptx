@@ -170,8 +170,8 @@ DONE:
 {
     .reg .u32 %r<28>;
     .reg .u64 %rd<20>;
-    .reg .f32 %f<20>;
-    .reg .pred %p<6>;
+    .reg .f32 %f<28>;
+    .reg .pred %p<8>;
     .shared .align 64 .f32 sm[128];
     ld.param.u64 %rd1, [pdst];
     ld.param.u64 %rd2, [psrc];
@@ -339,6 +339,7 @@ MXRSKIP:
     max.f32 %f5, %f5, %f13;
 NOSINKMAX:
     mov.f32 %f6, 0f00000000;
+    mov.f32 %f24, 0f00000000;
     mov.u32 %r5, %r4;
 SMLOOP:
     setp.ge.u32 %p2, %r5, %r1;
@@ -403,11 +404,46 @@ SMADD:
     mul.f32 %f3, %f3, %f9;
     add.f32 %f2, %f2, %f3;
     sub.f32 %f2, %f2, %f5;
-    mul.f32 %f2, %f2, 0f3FB8AA3B;
-    ex2.approx.f32 %f2, %f2;
+    setp.lt.f32 %p6, %f2, 0fC2AE0000;
+    @%p6 bra MEXPZ;
+    mul.f32 %f18, %f2, 0f3FB8AA3B;
+    cvt.rni.s32.f32 %r8, %f18;
+    cvt.rn.f32.s32 %f19, %r8;
+    mul.f32 %f20, %f19, 0f3F317200;
+    sub.f32 %f21, %f2, %f20;
+    mul.f32 %f20, %f19, 0f35BFBE8E;
+    sub.f32 %f21, %f21, %f20;
+    mov.f32 %f2, 0f3AB60B61;
+    mul.f32 %f2, %f2, %f21;
+    add.f32 %f2, %f2, 0f3C088889;
+    mul.f32 %f2, %f2, %f21;
+    add.f32 %f2, %f2, 0f3D2AAAAB;
+    mul.f32 %f2, %f2, %f21;
+    add.f32 %f2, %f2, 0f3E2AAAAB;
+    mul.f32 %f2, %f2, %f21;
+    add.f32 %f2, %f2, 0f3F000000;
+    mul.f32 %f2, %f2, %f21;
+    add.f32 %f2, %f2, 0f3F800000;
+    mul.f32 %f2, %f2, %f21;
+    add.f32 %f2, %f2, 0f3F800000;
+    setp.lt.s32 %p6, %r8, -126;
+    @%p6 bra MEXPZ;
+    add.s32 %r8, %r8, 127;
+    shl.b32 %r8, %r8, 23;
+    mov.b32 %f20, %r8;
+    mul.f32 %f2, %f2, %f20;
+    bra MEXPOK;
+MEXPZ:
+    mov.f32 %f2, 0f00000000;
+MEXPOK:
     add.u64 %rd13, %rd6, %rd8;
     st.global.f32 [%rd13], %f2;
-    add.f32 %f6, %f6, %f2;
+    sub.f32 %f21, %f2, %f24;
+    add.f32 %f22, %f6, %f21;
+    sub.f32 %f23, %f22, %f6;
+    sub.f32 %f23, %f23, %f21;
+    mov.f32 %f24, %f23;
+    mov.f32 %f6, %f22;
     add.u32 %r5, %r5, 128;
     bra SMLOOP;
 SMRED:
@@ -435,11 +471,46 @@ SMRSKIP:
     add.u64 %rd13, %rd18, %rd13;
     ld.global.f32 %f13, [%rd13];
     sub.f32 %f13, %f13, %f5;
-    mul.f32 %f13, %f13, 0f3FB8AA3B;
-    ex2.approx.f32 %f13, %f13;
+    setp.lt.f32 %p6, %f13, 0fC2AE0000;
+    @%p6 bra SEXPZ;
+    mul.f32 %f18, %f13, 0f3FB8AA3B;
+    cvt.rni.s32.f32 %r8, %f18;
+    cvt.rn.f32.s32 %f19, %r8;
+    mul.f32 %f20, %f19, 0f3F317200;
+    sub.f32 %f21, %f13, %f20;
+    mul.f32 %f20, %f19, 0f35BFBE8E;
+    sub.f32 %f21, %f21, %f20;
+    mov.f32 %f13, 0f3AB60B61;
+    mul.f32 %f13, %f13, %f21;
+    add.f32 %f13, %f13, 0f3C088889;
+    mul.f32 %f13, %f13, %f21;
+    add.f32 %f13, %f13, 0f3D2AAAAB;
+    mul.f32 %f13, %f13, %f21;
+    add.f32 %f13, %f13, 0f3E2AAAAB;
+    mul.f32 %f13, %f13, %f21;
+    add.f32 %f13, %f13, 0f3F000000;
+    mul.f32 %f13, %f13, %f21;
+    add.f32 %f13, %f13, 0f3F800000;
+    mul.f32 %f13, %f13, %f21;
+    add.f32 %f13, %f13, 0f3F800000;
+    setp.lt.s32 %p6, %r8, -126;
+    @%p6 bra SEXPZ;
+    add.s32 %r8, %r8, 127;
+    shl.b32 %r8, %r8, 23;
+    mov.b32 %f20, %r8;
+    mul.f32 %f13, %f13, %f20;
+    bra SEXPOK;
+SEXPZ:
+    mov.f32 %f13, 0f00000000;
+SEXPOK:
     add.f32 %f7, %f7, %f13;
 NOSINKSUM:
-    rcp.approx.f32 %f7, %f7;
+    // %f8 holds max_bias for every row. Refine the reciprocal in scratch registers.
+    rcp.approx.f32 %f10, %f7;
+    mul.f32 %f11, %f7, %f10;
+    mov.f32 %f12, 0f40000000;
+    sub.f32 %f11, %f12, %f11;
+    mul.f32 %f7, %f10, %f11;
     mov.u32 %r5, %r4;
 NRMLOOP:
     setp.ge.u32 %p2, %r5, %r1;

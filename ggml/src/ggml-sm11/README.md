@@ -60,6 +60,11 @@ Host-backed MUL_MAT weights do not fit in G84 VRAM. The resident cache reuses sp
 | `SM11_PREDICT_SPANS` | `4` | Predict-pin window size |
 | `SM11_GPU_MULMAT` | off | SM11 MUL_MAT stays off until this is `1` |
 | `SM11_REORDER` | off | Set `1` only after the SM11-R086 gate. Compile-out is `GGML_SM11_RISKY_REORDER`. Compute restores the caller node order afterward, and only for the saved node count. |
+| `SM11_SSM_CONV_HOST` | on in the fleet launcher | Set `0` to run the shortconv kernel on the GPU |
+| `SM11_ROPE_HOST` | off | Set `1` to skip the RoPE PTX kernel and use the host fallback |
+| `SM11_RMS_HOST` | off | Set `1` to skip the RMS_NORM PTX kernel and use the host fallback |
+| `SM11_NORM_HOST` | off | Set `1` to skip the NORM PTX kernel and use the host fallback |
+| `SM11_SOFTMAX_HOST` | off | Set `1` to skip the SOFT_MAX PTX kernels and use the host fallback |
 
 Pager stats (`SM11_PAGER_STATS=1`) print `ahead_ops` and `ahead_hits`.
 

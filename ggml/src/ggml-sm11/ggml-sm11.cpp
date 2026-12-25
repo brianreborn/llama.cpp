@@ -1239,6 +1239,8 @@ extern "C" bool sm11_supports_op_layout(const struct ggml_tensor * op) {
             if (op->src[2] && (op->src[2]->type != GGML_TYPE_F32 || !ggml_is_contiguous(op->src[2]))) return false;
             if (op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op) || !ggml_is_contiguous(op->src[0])) return false;
             if (!ggml_is_contiguous(op->src[1])) return false;
+            // CPU RoPE reads pos[i2]. The kernel indexes the position tensor the same way.
+            if (ggml_nelements(op->src[1]) < op->src[0]->ne[2]) return false;
             const int mode = op->op_params[2];
             if (mode != GGML_ROPE_TYPE_NORMAL && mode != GGML_ROPE_TYPE_NEOX) return false;
             float ext_factor = 0.0f;
@@ -1249,6 +1251,7 @@ extern "C" bool sm11_supports_op_layout(const struct ggml_tensor * op) {
             if (n_dims <= 0 || (n_dims % 2) != 0) return false;
             if (n_offs < 0 || (n_offs % 2) != 0) return false;
             if (n_offs + n_dims > op->src[0]->ne[0]) return false;
+            if (op->src[2] && op->src[2]->ne[0] < n_dims / 2) return false;
             return true;
         }
         case GGML_OP_REPEAT:
@@ -1406,6 +1409,36 @@ static bool sm11_ssm_conv_host_on() {
         const char * e = getenv("SM11_SSM_CONV_HOST");
         on = (e && e[0] == '0') ? 0 : 1;
     }
+    return on == 1;
+}
+
+static bool sm11_env_is_one(const char * name) {
+    const char * e = getenv(name);
+    return e && e[0] == '1' && e[1] == '\0';
+}
+
+// Host flags run CPU-matching kernels through sm11_host_fallback and skip PTX.
+static bool sm11_rope_host_on() {
+    static int on = -1;
+    if (on < 0) on = sm11_env_is_one("SM11_ROPE_HOST") ? 1 : 0;
+    return on == 1;
+}
+
+static bool sm11_rms_host_on() {
+    static int on = -1;
+    if (on < 0) on = sm11_env_is_one("SM11_RMS_HOST") ? 1 : 0;
+    return on == 1;
+}
+
+static bool sm11_norm_host_on() {
+    static int on = -1;
+    if (on < 0) on = sm11_env_is_one("SM11_NORM_HOST") ? 1 : 0;
+    return on == 1;
+}
+
+static bool sm11_softmax_host_on() {
+    static int on = -1;
+    if (on < 0) on = sm11_env_is_one("SM11_SOFTMAX_HOST") ? 1 : 0;
     return on == 1;
 }
 
@@ -2269,7 +2302,8 @@ static bool sm11_dispatch_node(sm11_context * sctx, ggml_tensor * node) {
         const bool dst_dev = node->data && sm11_tensor_data_on_device(node);
         const bool s0_dev = node->src[0] && sm11_tensor_data_on_device(node->src[0]);
         const bool s1_dev = node->src[1] && sm11_tensor_data_on_device(node->src[1]);
-        return sm11_host_fallback(node, dst_dev, s0_dev, s1_dev, sm11_fallback_dtoh, sm11_fallback_htod);
+        const bool s2_dev = node->src[2] && sm11_tensor_data_on_device(node->src[2]);
+        return sm11_host_fallback(node, dst_dev, s0_dev, s1_dev, sm11_fallback_dtoh, sm11_fallback_htod, s2_dev);
     }
     CUdeviceptr tmp_src[GGML_MAX_SRC] = {};
     bool owned_src[GGML_MAX_SRC] = {};
@@ -2653,6 +2687,7 @@ static bool sm11_dispatch_dev(sm11_context * sctx, ggml_tensor * node) {
         case GGML_OP_MUL:
         case GGML_OP_SUB: {
             if (!node->src[0] || !node->src[1] || !node->src[0]->data || !node->src[1]->data) return false;
+            if (!ggml_is_contiguous(node)) return false;
             CUdeviceptr a = reinterpret_cast<CUdeviceptr>(node->src[0]->data);
             CUdeviceptr b = reinterpret_cast<CUdeviceptr>(node->src[1]->data);
             unsigned n  = static_cast<unsigned>(ggml_nelements(node));
@@ -2675,6 +2710,8 @@ static bool sm11_dispatch_dev(sm11_context * sctx, ggml_tensor * node) {
             return sctx->launch(fn, gx, 1, 256, args);
         }
         case GGML_OP_SCALE: {
+            // Packed kernel. A strided destination uses the host fallback.
+            if (!node->src[0] || !ggml_is_contiguous(node->src[0]) || !ggml_is_contiguous(node)) return false;
             float s = 1.0f;
             float b = 0.0f;
             memcpy(&s, node->op_params, sizeof(float));
@@ -2720,6 +2757,7 @@ static bool sm11_dispatch_dev(sm11_context * sctx, ggml_tensor * node) {
             return false;
         }
         case GGML_OP_CLAMP: {
+            if (!node->src[0] || !ggml_is_contiguous(node->src[0]) || !ggml_is_contiguous(node)) return false;
             CUdeviceptr src = reinterpret_cast<CUdeviceptr>(node->src[0]->data);
             float lo = 0.0f, hi = 0.0f;
             memcpy(&lo, static_cast<const char *>(static_cast<const void *>(node->op_params)), sizeof(float));
@@ -2730,6 +2768,7 @@ static bool sm11_dispatch_dev(sm11_context * sctx, ggml_tensor * node) {
             return sctx->launch(sctx->k.clamp_f32, gx, 1, 256, args);
         }
         case GGML_OP_UNARY: {
+            if (!node->src[0] || !ggml_is_contiguous(node->src[0]) || !ggml_is_contiguous(node)) return false;
             CUdeviceptr src = reinterpret_cast<CUdeviceptr>(node->src[0]->data);
             unsigned n = static_cast<unsigned>(ggml_nelements(node));
             unsigned gx = (n + 255) / 256;
@@ -2744,6 +2783,8 @@ static bool sm11_dispatch_dev(sm11_context * sctx, ggml_tensor * node) {
         }
         case GGML_OP_RMS_NORM:
         case GGML_OP_NORM: {
+            if (node->op == GGML_OP_RMS_NORM && sm11_rms_host_on()) return false;
+            if (node->op == GGML_OP_NORM && sm11_norm_host_on()) return false;
             CUdeviceptr src = reinterpret_cast<CUdeviceptr>(node->src[0]->data);
             unsigned ncols = static_cast<unsigned>(node->src[0]->ne[0]);
             unsigned nrows = static_cast<unsigned>(ggml_nrows(node->src[0]));
@@ -2760,6 +2801,7 @@ static bool sm11_dispatch_dev(sm11_context * sctx, ggml_tensor * node) {
             return sctx->launch(fn, nrows, 1, 128, args);
         }
         case GGML_OP_SOFT_MAX: {
+            if (sm11_softmax_host_on()) return false;
             CUdeviceptr src = reinterpret_cast<CUdeviceptr>(node->src[0]->data);
             unsigned ncols = static_cast<unsigned>(node->src[0]->ne[0]);
             unsigned nrows = static_cast<unsigned>(ggml_nrows(node->src[0]));
@@ -2818,6 +2860,12 @@ static bool sm11_dispatch_dev(sm11_context * sctx, ggml_tensor * node) {
                 }
                 if (host_ok) return true;
             }
+            // The PTX kernel indexes packed rows. Strided views use the host fallback.
+            if (!node->src[0] || !node->src[1] ||
+                !ggml_is_contiguous(node->src[0]) || !ggml_is_contiguous(node->src[1]) ||
+                !ggml_is_contiguous(node)) {
+                return false;
+            }
             {
                 const char * dbg = getenv("GGML_SM11_DEBUG_FALLBACK");
                 if (dbg && dbg[0] && dbg[0] != '0') {
@@ -2875,6 +2923,8 @@ static bool sm11_dispatch_dev(sm11_context * sctx, ggml_tensor * node) {
         case GGML_OP_GET_ROWS: {
             const ggml_tensor * wt = node->src[0];
             const ggml_tensor * it = node->src[1];
+            // The gather writes packed rows. A strided destination uses the host fallback.
+            if (!node->data || !wt || !it || !ggml_is_contiguous(node)) return false;
             unsigned ncols = static_cast<unsigned>(wt->ne[0]);
             unsigned nrows = static_cast<unsigned>(ggml_nelements(it));
             if (nrows == 0 || ggml_nelements(node) == 0) return true;
@@ -3030,6 +3080,10 @@ static bool sm11_dispatch_dev(sm11_context * sctx, ggml_tensor * node) {
             return ok;
         }
         case GGML_OP_ROPE: {
+            if (sm11_rope_host_on()) return false;
+            if (!node->src[0] || !node->src[1] || !ggml_is_contiguous(node->src[0]) || !ggml_is_contiguous(node)) return false;
+            if (!ggml_is_contiguous(node->src[1])) return false;
+            if (ggml_nelements(node->src[1]) < node->src[0]->ne[2]) return false;
             CUdeviceptr src = reinterpret_cast<CUdeviceptr>(node->src[0]->data);
             CUdeviceptr pos = reinterpret_cast<CUdeviceptr>(node->src[1]->data);
             unsigned n_dims = static_cast<unsigned>(node->op_params[1]);
@@ -3474,6 +3528,7 @@ static enum ggml_status sm11_backend_graph_compute(ggml_backend_t backend, ggml_
         const bool dst_dev = node->data && sm11_tensor_data_on_device(node);
         const bool s0_dev = node->src[0] && sm11_tensor_data_on_device(node->src[0]);
         const bool s1_dev = node->src[1] && sm11_tensor_data_on_device(node->src[1]);
+        const bool s2_dev = node->src[2] && sm11_tensor_data_on_device(node->src[2]);
         const char * dbg = getenv("GGML_SM11_DEBUG_FALLBACK");
         if (dbg && dbg[0] && dbg[0] != '0') {
             fprintf(stderr,
@@ -3483,7 +3538,7 @@ static enum ggml_status sm11_backend_graph_compute(ggml_backend_t backend, ggml_
                     node->src[0] ? node->src[0]->name : "-",
                     node->src[1] ? node->src[1]->name : "-");
         }
-        if (!sm11_host_fallback(node, dst_dev, s0_dev, s1_dev, sm11_fallback_dtoh, sm11_fallback_htod)) {
+        if (!sm11_host_fallback(node, dst_dev, s0_dev, s1_dev, sm11_fallback_dtoh, sm11_fallback_htod, s2_dev)) {
             fprintf(stderr, "ggml-sm11: unsupported op %s and host fallback failed\n",
                     ggml_op_name(node->op));
             sm11_hvvram_predict_release_all(sctx->pager);
