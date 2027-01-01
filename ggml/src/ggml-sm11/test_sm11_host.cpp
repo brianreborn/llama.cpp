@@ -231,6 +231,68 @@ static void test_supports_op_guards() {
         check_bool("supports_op: SOFT_MAX null src0 rejected", !sm11_supports_op_layout(&sm_null));
     }
 
+    // REPEAT
+    {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 2);
+        ggml_tensor * shape = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 6);
+        ggml_tensor * rp = ggml_repeat(ctx, a, shape);
+        check_bool("supports_op: REPEAT contiguous valid", sm11_supports_op_layout(rp));
+        ggml_tensor rp_src_nc = make_noncontig_copy(a);
+        ggml_tensor rp_bad_src = *rp;
+        rp_bad_src.src[0] = &rp_src_nc;
+        check_bool("supports_op: REPEAT non-contig src0 rejected", !sm11_supports_op_layout(&rp_bad_src));
+        ggml_tensor rp_bad_dst = make_noncontig_copy(rp);
+        check_bool("supports_op: REPEAT non-contig dst rejected", !sm11_supports_op_layout(&rp_bad_dst));
+        ggml_tensor rp_null = *rp;
+        rp_null.src[0] = nullptr;
+        check_bool("supports_op: REPEAT null src0 rejected", !sm11_supports_op_layout(&rp_null));
+    }
+
+    // Type-converting CPY
+    {
+        const ggml_type pairs[3][2] = {
+            { GGML_TYPE_I32, GGML_TYPE_F32 },
+            { GGML_TYPE_F16, GGML_TYPE_F32 },
+            { GGML_TYPE_F32, GGML_TYPE_F16 },
+        };
+        for (const auto & p : pairs) {
+            ggml_tensor * a = ggml_new_tensor_2d(ctx, p[0], 4, 3);
+            ggml_tensor * dst = ggml_new_tensor_2d(ctx, p[1], 4, 3);
+            ggml_tensor * cp = ggml_cpy(ctx, a, dst);
+            char label[128];
+            auto check = [&](const char * what, bool cond) {
+                snprintf(label, sizeof(label), "supports_op: CPY %s->%s %s",
+                         ggml_type_name(p[0]), ggml_type_name(p[1]), what);
+                check_bool(label, cond);
+            };
+            check("contiguous valid", sm11_supports_op_layout(cp));
+            ggml_tensor src_nc = make_noncontig_copy(a);
+            ggml_tensor bad_src = *cp;
+            bad_src.src[0] = &src_nc;
+            check("non-contig src rejected", !sm11_supports_op_layout(&bad_src));
+            ggml_tensor bad_dst = make_noncontig_copy(cp);
+            check("non-contig dst rejected", !sm11_supports_op_layout(&bad_dst));
+            ggml_tensor null_src = *cp;
+            null_src.src[0] = nullptr;
+            check("null src rejected", !sm11_supports_op_layout(&null_src));
+        }
+        // F32 -> F32 copies still support strided tensors.
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 3);
+        ggml_tensor * dst = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, 4);
+        ggml_tensor * cp = ggml_cpy(ctx, ggml_transpose(ctx, a), dst);
+        check_bool("supports_op: CPY F32->F32 strided src valid", sm11_supports_op_layout(cp));
+    }
+
+    // Gating for multidimensional GET_ROWS
+    {
+        ggml_tensor * w = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 5, 4, 2, 2);
+        ggml_tensor * i2 = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 3, 2);
+        ggml_tensor * w3 = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 5, 4, 2);
+        ggml_tensor * i3 = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, 3, 2, 2);
+        check_bool("supports_op: GET_ROWS 2D indices valid", sm11_supports_op_layout(ggml_get_rows(ctx, w3, i2)));
+        check_bool("supports_op: GET_ROWS 3D indices valid", sm11_supports_op_layout(ggml_get_rows(ctx, w, i3)));
+    }
+
     ggml_free(ctx);
 }
 
@@ -368,6 +430,43 @@ static void test_host_ops() {
         check_bool("host GET_ROWS oob(-1) returns false", !sm11_host_fallback(gr, false, false, false, nullptr, nullptr));
         id[2] = nr;
         check_bool("host GET_ROWS oob(nr) returns false", !sm11_host_fallback(gr, false, false, false, nullptr, nullptr));
+    }
+
+    // 6b. GET_ROWS with 2D and 3D indices, selecting a distinct source slice per index group
+    for (int dims = 2; dims <= 3; ++dims) {
+        const int nc = 5, nr = 4, ni = 3, n2 = 2, n3 = dims == 3 ? 2 : 1;
+        ggml_tensor * w = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, nc, nr, n2, n3);
+        ggml_tensor * idx = dims == 2 ? ggml_new_tensor_2d(ctx, GGML_TYPE_I32, ni, n2)
+                                      : ggml_new_tensor_3d(ctx, GGML_TYPE_I32, ni, n2, n3);
+        float * wd = (float *) w->data;
+        int32_t * id = (int32_t *) idx->data;
+        for (int i3 = 0; i3 < n3; ++i3)
+            for (int i2 = 0; i2 < n2; ++i2)
+                for (int r = 0; r < nr; ++r)
+                    for (int c = 0; c < nc; ++c)
+                        wd[((i3 * n2 + i2) * nr + r) * nc + c] = (float) (1000 * i3 + 100 * i2 + 10 * r + c);
+        std::vector<float> ref;
+        for (int i3 = 0; i3 < n3; ++i3)
+            for (int i2 = 0; i2 < n2; ++i2)
+                for (int i = 0; i < ni; ++i) {
+                    const int r = (i * 3 + i2 + 2 * i3 + 1) % nr;
+                    id[(i3 * n2 + i2) * ni + i] = r;
+                    for (int c = 0; c < nc; ++c)
+                        ref.push_back((float) (1000 * i3 + 100 * i2 + 10 * r + c));
+                }
+        ggml_tensor * gr = ggml_get_rows(ctx, w, idx);
+        check_bool(dims == 2 ? "host GET_ROWS 2D indices returns true" : "host GET_ROWS 3D indices returns true",
+                   sm11_host_fallback(gr, false, false, false, nullptr, nullptr));
+        check_vec(dims == 2 ? "host GET_ROWS 2D indices numerical" : "host GET_ROWS 3D indices numerical",
+                  (const float *) gr->data, ref.data(), ref.size(), 1e-5f);
+        // An invalid index in the last slice must also be rejected.
+        const int last = ni * n2 * n3 - 1;
+        id[last] = -1;
+        check_bool(dims == 2 ? "host GET_ROWS 2D oob(-1) returns false" : "host GET_ROWS 3D oob(-1) returns false",
+                   !sm11_host_fallback(gr, false, false, false, nullptr, nullptr));
+        id[last] = nr;
+        check_bool(dims == 2 ? "host GET_ROWS 2D oob(nr) returns false" : "host GET_ROWS 3D oob(nr) returns false",
+                   !sm11_host_fallback(gr, false, false, false, nullptr, nullptr));
     }
 
     // 7. SET_ROWS valid F32 scatter + out-of-bounds rejection

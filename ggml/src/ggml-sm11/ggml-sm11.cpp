@@ -987,6 +987,7 @@ extern "C" bool sm11_supports_op_layout(const struct ggml_tensor * op) {
             if (!op->src[0] || ggml_nelements(op->src[0]) != ggml_nelements(op)) return false;
             if (op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32) return true;
             return op->op == GGML_OP_CPY &&
+                   ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op) &&
                    ((op->src[0]->type == GGML_TYPE_I32 && op->type == GGML_TYPE_F32) ||
                     (op->src[0]->type == GGML_TYPE_F16 && op->type == GGML_TYPE_F32) ||
                     (op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F16));
@@ -1117,7 +1118,7 @@ extern "C" bool sm11_supports_op_layout(const struct ggml_tensor * op) {
         }
         case GGML_OP_REPEAT:
             return op->src[0] && op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
-                   ggml_is_contiguous(op);
+                   ggml_is_contiguous(op) && ggml_is_contiguous(op->src[0]);
         case GGML_OP_TOP_K:
             return op->src[0] && op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_I32 &&
                    ggml_is_contiguous(op) && ggml_is_contiguous(op->src[0]) &&
@@ -2080,6 +2081,14 @@ static bool sm11_dispatch_dev(sm11_context * sctx, ggml_tensor * node) {
             const bool flat_rows = wt->ne[2] == 1 && wt->ne[3] == 1 && it->ne[1] == 1 && it->ne[2] == 1;
             if (flat_rows && wt->type == GGML_TYPE_F32 && !sm11_tensor_on_host(wt) &&
                 !sm11_tensor_on_host(node)) {
+                // The indices are already on the host; reject invalid rows before launching.
+                for (unsigned r = 0; r < nrows; ++r) {
+                    if (ids[r] < 0 || ids[r] >= wt->ne[1]) {
+                        fprintf(stderr, "ggml-sm11: GET_ROWS id %d outside ne1=%lld wt=%s ne0=%lld\n",
+                                ids[r], (long long) wt->ne[1], ggml_type_name(wt->type), (long long) wt->ne[0]);
+                        return false;
+                    }
+                }
                 if (!sm11_upload_tensor(sctx, it, &idx, &idx_owned)) {
                     size_t free_b = 0, total_b = 0;
                     sctx->cu.cuMemGetInfo(&free_b, &total_b);
