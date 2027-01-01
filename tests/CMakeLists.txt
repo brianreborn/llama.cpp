@@ -466,3 +466,7 @@ if (TARGET gguf-model-data)
     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
     target_compile_definitions(test-export-graph-ops PRIVATE LLAMA_HF_FETCH)
 endif()
+
+if (GGML_SM11 AND TARGET test_sm11_host)
+    add_test(NAME test-sm11-host COMMAND $<TARGET_FILE:test_sm11_host>)
+endif()
