@@ -1118,7 +1118,185 @@ static void sm11_parse_op_env_list(const char * list, bool out[GGML_OP_COUNT]) {
 
 static bool sm11_conv_locality_op(const ggml_tensor * op);
 
+extern "C" bool sm11_supports_op_layout(const struct ggml_tensor * op) {
+    if (!op) return false;
+    switch (op->op) {
+        case GGML_OP_NONE:
+        case GGML_OP_RESHAPE:
+        case GGML_OP_VIEW:
+        case GGML_OP_PERMUTE:
+        case GGML_OP_TRANSPOSE:
+            return true;
+        case GGML_OP_CPY:
+        case GGML_OP_CONT:
+        case GGML_OP_DUP:
+            if (!op->src[0] || ggml_nelements(op->src[0]) != ggml_nelements(op)) return false;
+            if (op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32) return true;
+            return op->op == GGML_OP_CPY &&
+                   ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op) &&
+                   ((op->src[0]->type == GGML_TYPE_I32 && op->type == GGML_TYPE_F32) ||
+                    (op->src[0]->type == GGML_TYPE_F16 && op->type == GGML_TYPE_F32) ||
+                    (op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F16));
+        case GGML_OP_CONCAT:
+            return op->src[0] && op->src[1] &&
+                   op->src[0]->type == GGML_TYPE_F32 &&
+                   op->src[1]->type == GGML_TYPE_F32 &&
+                   op->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(op);
+        case GGML_OP_PAD:
+            return op->src[0] &&
+                   op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(op) && !op->op_params[8];
+        case GGML_OP_FILL:
+            return ggml_is_contiguous(op) &&
+                   (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16);
+        case GGML_OP_SET_ROWS: {
+            if (!op->src[0] || !op->src[1]) return false;
+            if (op->src[1]->type != GGML_TYPE_I32 && op->src[1]->type != GGML_TYPE_I64) return false;
+            if (op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32) return true;
+            if (op->type == GGML_TYPE_F16 &&
+                (op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_F32)) {
+                return true;
+            }
+            return false;
+        }
+        case GGML_OP_ADD:
+        case GGML_OP_MUL:
+        case GGML_OP_SUB:
+            return op->src[0] && op->src[1] &&
+                   op->src[0]->type == GGML_TYPE_F32 &&
+                   op->src[1]->type == GGML_TYPE_F32 &&
+                   op->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(op) &&
+                   ggml_is_contiguous(op->src[0]) &&
+                   ggml_is_contiguous(op->src[1]) &&
+                   ggml_can_repeat(op->src[1], op->src[0]);
+        case GGML_OP_SCALE:
+        case GGML_OP_CLAMP:
+            return op->src[0] &&
+                   op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(op) &&
+                   ggml_is_contiguous(op->src[0]);
+        case GGML_OP_UNARY: {
+            if (!op->src[0] || op->src[0]->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 ||
+                !ggml_is_contiguous(op) || !ggml_is_contiguous(op->src[0])) return false;
+            auto uop = ggml_get_unary_op(op);
+            return uop == GGML_UNARY_OP_SILU || uop == GGML_UNARY_OP_GELU ||
+                   uop == GGML_UNARY_OP_RELU || uop == GGML_UNARY_OP_SIGMOID ||
+                   uop == GGML_UNARY_OP_TANH;
+        }
+        case GGML_OP_RMS_NORM:
+        case GGML_OP_NORM:
+            return op->src[0] &&
+                   op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(op) &&
+                   ggml_is_contiguous(op->src[0]);
+        case GGML_OP_SOFT_MAX: {
+            if (!op->src[0] || op->src[0]->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 ||
+                !ggml_is_contiguous(op->src[0]) || !ggml_is_contiguous(op)) {
+                return false;
+            }
+            if (op->src[1]) {
+                if (op->src[1]->type != GGML_TYPE_F32 && op->src[1]->type != GGML_TYPE_F16) return false;
+                if (!ggml_is_contiguous(op->src[1])) return false;
+                if (op->src[1]->ne[0] != op->src[0]->ne[0]) return false;
+                if (op->src[1]->ne[1] < op->src[0]->ne[1]) return false;
+                if (op->src[0]->ne[2] % op->src[1]->ne[2] != 0) return false;
+                if (op->src[0]->ne[3] % op->src[1]->ne[3] != 0) return false;
+            }
+            if (op->src[2]) {
+                if (op->src[2]->type != GGML_TYPE_F32 || !ggml_is_contiguous(op->src[2])) return false;
+                if (op->src[2]->ne[0] != op->src[0]->ne[2]) return false;
+                // Unmasked softmax kernel has no sink path.
+                if (!op->src[1]) return false;
+            }
+            return true;
+        }
+        case GGML_OP_SSM_CONV:
+            return op->src[0] && op->src[1] &&
+                   op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+                   op->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(op) &&
+                   ggml_is_contiguous(op->src[0]) &&
+                   ggml_is_contiguous(op->src[1]);
+        case GGML_OP_FLASH_ATTN_EXT: {
+            if (!op->src[0] || op->src[0]->type != GGML_TYPE_F32) return false;
+            if (!op->src[1] || (op->src[1]->type != GGML_TYPE_F32 && op->src[1]->type != GGML_TYPE_F16)) return false;
+            if (!op->src[2] || (op->src[2]->type != GGML_TYPE_F32 && op->src[2]->type != GGML_TYPE_F16)) return false;
+            if (op->type != GGML_TYPE_F32) return false;
+            if (op->src[0]->ne[0] > 128 || op->src[2]->ne[0] > 128) return false;
+            if (op->src[3]) {
+                if (op->src[3]->type != GGML_TYPE_F16 && op->src[3]->type != GGML_TYPE_F32) return false;
+                if (!ggml_is_contiguous(op->src[3])) return false;
+            }
+            if (op->src[4]) return false; // sinks not in the fused kernel
+            float max_bias = 0.0f, logit_softcap = 0.0f;
+            memcpy(&max_bias, (const float *) op->op_params + 1, sizeof(float));
+            memcpy(&logit_softcap, (const float *) op->op_params + 2, sizeof(float));
+            return max_bias == 0.0f && logit_softcap == 0.0f;
+        }
+        case GGML_OP_GET_ROWS:
+            if (!op->src[0] || !op->src[1] || op->src[1]->type != GGML_TYPE_I32 || op->type != GGML_TYPE_F32) return false;
+            if (!ggml_is_contiguous(op) || !ggml_is_contiguous(op->src[1])) return false;
+            if (op->src[0]->type == GGML_TYPE_F32) return ggml_is_contiguous(op->src[0]);
+            return (op->src[0]->type == GGML_TYPE_Q4_K ||
+                    op->src[0]->type == GGML_TYPE_Q5_K ||
+                    op->src[0]->type == GGML_TYPE_Q6_K) &&
+                   ggml_is_contiguous(op->src[0]) &&
+                   (op->src[0]->ne[0] % 256 == 0);
+        case GGML_OP_ROPE: {
+            if (!op->src[0] || !op->src[1]) return false;
+            if (op->src[0]->type != GGML_TYPE_F32 || op->src[1]->type != GGML_TYPE_I32) return false;
+            if (op->src[2] && (op->src[2]->type != GGML_TYPE_F32 || !ggml_is_contiguous(op->src[2]))) return false;
+            if (op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op) || !ggml_is_contiguous(op->src[0])) return false;
+            if (!ggml_is_contiguous(op->src[1])) return false;
+            const int mode = op->op_params[2];
+            if (mode != GGML_ROPE_TYPE_NORMAL && mode != GGML_ROPE_TYPE_NEOX) return false;
+            float ext_factor = 0.0f;
+            memcpy(&ext_factor, (const float *) op->op_params + 7, sizeof(float));
+            if (ext_factor != 0.0f) return false; // YaRN interpolation is not in the kernel
+            const int n_dims = op->op_params[1];
+            const int n_offs = op->op_params[15];
+            if (n_dims <= 0 || (n_dims % 2) != 0) return false;
+            if (n_offs < 0 || (n_offs % 2) != 0) return false;
+            if (n_offs + n_dims > op->src[0]->ne[0]) return false;
+            return true;
+        }
+        case GGML_OP_REPEAT:
+            return op->src[0] && op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(op) && ggml_is_contiguous(op->src[0]);
+        case GGML_OP_TOP_K:
+            return op->src[0] && op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_I32 &&
+                   ggml_is_contiguous(op) && ggml_is_contiguous(op->src[0]) &&
+                   op->ne[0] > 0 && op->ne[0] <= op->src[0]->ne[0];
+        case GGML_OP_MUL_MAT: {
+            // G84 MUL_MAT is far slower than the CPU backend. Leave MUL_MAT on CPU unless
+            // SM11_GPU_MULMAT=1 asks for the SM11 kernels.
+            static int gpu_mm = -1;
+            if (gpu_mm < 0) {
+                const char * e = getenv("SM11_GPU_MULMAT");
+                gpu_mm = (e && e[0] && e[0] != '0') ? 1 : 0;
+            }
+            if (!gpu_mm) return false;
+            const ggml_tensor * a = op->src[0];
+            const ggml_tensor * b = op->src[1];
+            if (!a || !b) return false;
+            if (b->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) return false;
+            if (a->ne[2] != 1 || a->ne[3] != 1 || b->ne[2] != 1 || b->ne[3] != 1) return false;
+            if (!ggml_is_contiguous(op) || !ggml_is_contiguous(a) || !ggml_is_contiguous(b)) return false;
+            if (a->type == GGML_TYPE_F32) return true;
+            if ((a->type == GGML_TYPE_Q4_0 || a->type == GGML_TYPE_Q8_0) && (a->ne[0] % 32 == 0)) return true;
+            if ((a->type == GGML_TYPE_Q4_K || a->type == GGML_TYPE_Q5_K ||
+                 a->type == GGML_TYPE_Q6_K) && (a->ne[0] % 256 == 0)) return true;
+            return false;
+        }
+        default:
+            return false;
+    }
+}
+
 static bool sm11_supports_op_impl(const ggml_tensor * op) {
+    if (!op) return false;
     // SM11_CPU_OPS=ALL or a comma-separated list of ggml op names keeps those ops on CPU.
     // SM11_GPU_OPS=1 enables every SM11 kernel that passes the checks below.
     // SM11_GPU_OPS=GET_ROWS,ROPE (comma names, not digits) enables only those ops on SM11;
@@ -1182,165 +1360,7 @@ static bool sm11_supports_op_impl(const ggml_tensor * op) {
             }
         }
     }
-    switch (op->op) {
-        case GGML_OP_NONE:
-        case GGML_OP_RESHAPE:
-        case GGML_OP_VIEW:
-        case GGML_OP_PERMUTE:
-        case GGML_OP_TRANSPOSE:
-            return true;
-        case GGML_OP_CPY:
-        case GGML_OP_CONT:
-        case GGML_OP_DUP:
-            if (!op->src[0] || ggml_nelements(op->src[0]) != ggml_nelements(op)) return false;
-            if (op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32) return true;
-            return op->op == GGML_OP_CPY &&
-                   ((op->src[0]->type == GGML_TYPE_I32 && op->type == GGML_TYPE_F32) ||
-                    (op->src[0]->type == GGML_TYPE_F16 && op->type == GGML_TYPE_F32) ||
-                    (op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F16));
-        case GGML_OP_CONCAT:
-            return op->src[0] && op->src[1] &&
-                   op->src[0]->type == GGML_TYPE_F32 &&
-                   op->src[1]->type == GGML_TYPE_F32 &&
-                   op->type == GGML_TYPE_F32;
-        case GGML_OP_PAD:
-            return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
-        case GGML_OP_FILL:
-            return ggml_is_contiguous(op) &&
-                   (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16);
-        case GGML_OP_SET_ROWS: {
-            if (!op->src[0] || !op->src[1]) return false;
-            if (op->src[1]->type != GGML_TYPE_I32 && op->src[1]->type != GGML_TYPE_I64) return false;
-            if (op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32) return true;
-            if (op->type == GGML_TYPE_F16 &&
-                (op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_F32)) {
-                return true;
-            }
-            return false;
-        }
-        case GGML_OP_ADD:
-        case GGML_OP_MUL:
-        case GGML_OP_SUB:
-            return op->src[0]->type == GGML_TYPE_F32 &&
-                   op->src[1]->type == GGML_TYPE_F32 &&
-                   op->type == GGML_TYPE_F32 &&
-                   ggml_is_contiguous(op->src[0]) &&
-                   ggml_is_contiguous(op->src[1]) &&
-                   ggml_can_repeat(op->src[1], op->src[0]);
-        case GGML_OP_SCALE:
-        case GGML_OP_CLAMP:
-            return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
-                   ggml_is_contiguous(op->src[0]);
-        case GGML_OP_UNARY: {
-            if (op->src[0]->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 ||
-                !ggml_is_contiguous(op->src[0])) return false;
-            auto uop = ggml_get_unary_op(op);
-            return uop == GGML_UNARY_OP_SILU || uop == GGML_UNARY_OP_GELU ||
-                   uop == GGML_UNARY_OP_RELU || uop == GGML_UNARY_OP_SIGMOID ||
-                   uop == GGML_UNARY_OP_TANH;
-        }
-        case GGML_OP_RMS_NORM:
-        case GGML_OP_NORM:
-            return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
-                   ggml_is_contiguous(op->src[0]);
-        case GGML_OP_SOFT_MAX: {
-            if (op->src[0]->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 ||
-                !ggml_is_contiguous(op->src[0]) || !ggml_is_contiguous(op)) {
-                return false;
-            }
-            if (op->src[1]) {
-                if (op->src[1]->type != GGML_TYPE_F32 && op->src[1]->type != GGML_TYPE_F16) return false;
-                if (!ggml_is_contiguous(op->src[1])) return false;
-                if (op->src[1]->ne[0] != op->src[0]->ne[0]) return false;
-                if (op->src[1]->ne[1] < op->src[0]->ne[1]) return false;
-                if (op->src[0]->ne[2] % op->src[1]->ne[2] != 0) return false;
-                if (op->src[0]->ne[3] % op->src[1]->ne[3] != 0) return false;
-            }
-            if (op->src[2]) {
-                if (op->src[2]->type != GGML_TYPE_F32 || !ggml_is_contiguous(op->src[2])) return false;
-                if (op->src[2]->ne[0] != op->src[0]->ne[2]) return false;
-                // Unmasked softmax kernel has no sink path.
-                if (!op->src[1]) return false;
-            }
-            return true;
-        }
-        case GGML_OP_SSM_CONV:
-            // Host execution accepts ggml's row-packed strides. The PTX kernel is contiguous-only.
-            return op->src[0] && op->src[1] &&
-                   op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
-                   op->type == GGML_TYPE_F32 &&
-                   op->src[0]->nb[0] == sizeof(float) &&
-                   op->src[1]->nb[0] == sizeof(float) &&
-                   op->nb[0] == sizeof(float);
-        case GGML_OP_FLASH_ATTN_EXT: {
-            if (!op->src[0] || op->src[0]->type != GGML_TYPE_F32) return false;
-            if (!op->src[1] || (op->src[1]->type != GGML_TYPE_F32 && op->src[1]->type != GGML_TYPE_F16)) return false;
-            if (!op->src[2] || (op->src[2]->type != GGML_TYPE_F32 && op->src[2]->type != GGML_TYPE_F16)) return false;
-            if (op->type != GGML_TYPE_F32) return false;
-            if (op->src[0]->ne[0] > 128 || op->src[2]->ne[0] > 128) return false;
-            if (op->src[3]) {
-                if (op->src[3]->type != GGML_TYPE_F16 && op->src[3]->type != GGML_TYPE_F32) return false;
-                if (!ggml_is_contiguous(op->src[3])) return false;
-            }
-            if (op->src[4]) return false; // sinks not in the fused kernel
-            float max_bias = 0.0f, logit_softcap = 0.0f;
-            memcpy(&max_bias, (const float *) op->op_params + 1, sizeof(float));
-            memcpy(&logit_softcap, (const float *) op->op_params + 2, sizeof(float));
-            return max_bias == 0.0f && logit_softcap == 0.0f;
-        }
-        case GGML_OP_GET_ROWS:
-            if (!op->src[1] || op->src[1]->type != GGML_TYPE_I32 || op->type != GGML_TYPE_F32) return false;
-            if (!ggml_is_contiguous(op->src[1])) return false;
-            if (op->src[0]->type == GGML_TYPE_F32) return ggml_is_contiguous(op->src[0]);
-            return (op->src[0]->type == GGML_TYPE_Q4_K ||
-                    op->src[0]->type == GGML_TYPE_Q5_K ||
-                    op->src[0]->type == GGML_TYPE_Q6_K) &&
-                   (op->src[0]->ne[0] % 256 == 0);
-        case GGML_OP_ROPE: {
-            if (op->src[0]->type != GGML_TYPE_F32 || op->src[1]->type != GGML_TYPE_I32) return false;
-            if (op->src[2] && op->src[2]->type != GGML_TYPE_F32) return false;
-            if (op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op->src[0])) return false;
-            if (!ggml_is_contiguous(op->src[1])) return false;
-            const int mode = op->op_params[2];
-            if (mode != GGML_ROPE_TYPE_NORMAL && mode != GGML_ROPE_TYPE_NEOX) return false;
-            float ext_factor = 0.0f;
-            memcpy(&ext_factor, (const float *) op->op_params + 7, sizeof(float));
-            if (ext_factor != 0.0f) return false; // YaRN interpolation is not in the kernel
-            const int n_dims = op->op_params[1];
-            const int n_offs = op->op_params[15];
-            if (n_dims <= 0 || (n_dims % 2) != 0) return false;
-            if (n_offs < 0 || (n_offs % 2) != 0) return false;
-            if (n_offs + n_dims > op->src[0]->ne[0]) return false;
-            return true;
-        }
-        case GGML_OP_REPEAT:
-            return op->src[0] && op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
-        case GGML_OP_TOP_K:
-            return op->src[0] && op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_I32 &&
-                   op->ne[0] > 0 && op->ne[0] <= op->src[0]->ne[0];
-        case GGML_OP_MUL_MAT: {
-            // G84 MUL_MAT is far slower than the CPU backend. Leave MUL_MAT on CPU unless
-            // SM11_GPU_MULMAT=1 asks for the SM11 kernels.
-            static int gpu_mm = -1;
-            if (gpu_mm < 0) {
-                const char * e = getenv("SM11_GPU_MULMAT");
-                gpu_mm = (e && e[0] && e[0] != '0') ? 1 : 0;
-            }
-            if (!gpu_mm) return false;
-            const ggml_tensor * a = op->src[0];
-            const ggml_tensor * b = op->src[1];
-            if (b->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) return false;
-            if (a->ne[2] != 1 || a->ne[3] != 1 || b->ne[2] != 1 || b->ne[3] != 1) return false;
-            if (!ggml_is_contiguous(a) || !ggml_is_contiguous(b)) return false;
-            if (a->type == GGML_TYPE_F32) return true;
-            if ((a->type == GGML_TYPE_Q4_0 || a->type == GGML_TYPE_Q8_0) && (a->ne[0] % 32 == 0)) return true;
-            if ((a->type == GGML_TYPE_Q4_K || a->type == GGML_TYPE_Q5_K ||
-                 a->type == GGML_TYPE_Q6_K) && (a->ne[0] % 256 == 0)) return true;
-            return false;
-        }
-        default:
-            return false;
-    }
+    return sm11_supports_op_layout(op);
 }
 
 static bool sm11_stage_slot(sm11_context * sctx, size_t nbytes, CUdeviceptr * out) {
@@ -2883,6 +2903,14 @@ static bool sm11_dispatch_dev(sm11_context * sctx, ggml_tensor * node) {
             const bool flat_rows = wt->ne[2] == 1 && wt->ne[3] == 1 && it->ne[1] == 1 && it->ne[2] == 1;
             if (flat_rows && wt->type == GGML_TYPE_F32 && !sm11_tensor_on_host(wt) &&
                 !sm11_tensor_on_host(node)) {
+                // The indices are already on the host; reject invalid rows before launching.
+                for (unsigned r = 0; r < nrows; ++r) {
+                    if (ids[r] < 0 || ids[r] >= wt->ne[1]) {
+                        fprintf(stderr, "ggml-sm11: GET_ROWS id %d outside ne1=%lld wt=%s ne0=%lld\n",
+                                ids[r], (long long) wt->ne[1], ggml_type_name(wt->type), (long long) wt->ne[0]);
+                        return false;
+                    }
+                }
                 if (!sm11_upload_tensor(sctx, it, &idx, &idx_owned)) {
                     size_t free_b = 0, total_b = 0;
                     sctx->cu.cuMemGetInfo(&free_b, &total_b);

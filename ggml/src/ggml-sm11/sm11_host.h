@@ -14,6 +14,8 @@ bool sm11_host_fallback(struct ggml_tensor * node, bool dst_dev, bool s0_dev, bo
                         int (*dtoh)(void *, unsigned long long, size_t),
                         int (*htod)(unsigned long long, const void *, size_t));
 
+bool sm11_supports_op_layout(const struct ggml_tensor * op);
+
 #ifdef __cplusplus
 }
 #endif
