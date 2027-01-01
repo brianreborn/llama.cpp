@@ -381,8 +381,6 @@ private:
             env_ptx,
             "kernels_sm11.ptx",
             "ggml/src/ggml-sm11/kernels_sm11.ptx",
-            "/usr/home/green/brianreborn/familia-0.6.0/src/familia/code-bootstraps-llama.cpp/llama.cpp/ggml/src/ggml-sm11/kernels_sm11.ptx",
-            "/usr/home/green/repos/llama.cpp/ggml/src/ggml-sm11/kernels_sm11.ptx",
         };
         for (const char * p : candidates) {
             std::string base = read_file(p);
@@ -394,15 +392,6 @@ private:
             if (extra.empty()) extra = read_file("kernels_sm11_extra.ptx");
             if (fattn.empty()) fattn = read_file("kernels_sm11_fattn.ptx");
             if (kquant.empty()) kquant = read_file("kernels_sm11_kquant.ptx");
-            if (fattn.empty()) {
-                fattn = read_file("/usr/home/green/brianreborn/familia-0.6.0/src/familia/code-bootstraps-llama.cpp/llama.cpp/ggml/src/ggml-sm11/kernels_sm11_fattn.ptx");
-            }
-            if (kquant.empty()) {
-                kquant = read_file("/usr/home/green/brianreborn/familia-0.6.0/src/familia/code-bootstraps-llama.cpp/llama.cpp/ggml/src/ggml-sm11/kernels_sm11_kquant.ptx");
-            }
-            if (extra.empty()) {
-                extra = read_file("/usr/home/green/brianreborn/familia-0.6.0/src/familia/code-bootstraps-llama.cpp/llama.cpp/ggml/src/ggml-sm11/kernels_sm11_extra.ptx");
-            }
             base += "\n";
             base += extra;
             base += "\n";
