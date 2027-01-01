@@ -63,9 +63,12 @@ static float f16_to_f32(uint16_t h) {
 }
 
 static float max_err(const std::vector<float> & a, const std::vector<float> & b) {
+    if (a.size() != b.size()) return INFINITY;
     float m = 0.0f;
     for (size_t i = 0; i < a.size(); ++i) {
+        if (std::isnan(a[i]) || std::isnan(b[i])) return NAN;
         float d = std::fabs(a[i] - b[i]);
+        if (std::isnan(d)) return NAN;
         if (d > m) m = d;
     }
     return m;
@@ -88,7 +91,7 @@ static int skip_no_gpu(const char * reason, const char * detail) {
 static int check_vec(const char * name, const std::vector<float> & got, const std::vector<float> & ref, float tol) {
     ++g_checks_run;
     float e = max_err(got, ref);
-    bool ok = (e <= tol);
+    bool ok = !std::isnan(e) && (e <= tol);
     printf("  [%s] %-20s max_err=%.6g (tol=%.6g)\n", ok ? "PASS" : "FAIL", name, e, tol);
     if (ok) ++g_checks_passed;
     return ok ? 0 : 1;
@@ -211,7 +214,7 @@ static void make_q6_K_block(uint8_t * blk, unsigned seed, std::vector<float> & r
 }
 
 int main(int argc, char ** argv) {
-    const char * ptx_path = argc > 1 ? argv[1] : "/usr/home/green/repos/llama.cpp/ggml/src/ggml-sm11/kernels_sm11.ptx";
+    const char * ptx_path = argc > 1 ? argv[1] : "ggml/src/ggml-sm11/kernels_sm11.ptx";
     const char * lib_name = getenv("SM11_LIBCUDA");
     void * h = dlopen(lib_name ? lib_name : "libcuda.so.1", RTLD_LAZY);
     if (!h) h = dlopen("libcuda.so", RTLD_LAZY);
@@ -236,7 +239,11 @@ int main(int argc, char ** argv) {
     LOAD(cuMemcpyDtoH, "cuMemcpyDtoH_v2");
     LOAD(cuLaunchKernel, "cuLaunchKernel");
 
-    CK(p_cuInit(0));
+    {
+        const CUresult init_r = p_cuInit(0);
+        if (init_r == 100) return skip_no_gpu("no CUDA device available", "CUDA_ERROR_NO_DEVICE");
+        CK(init_r);
+    }
     int ndev = 0;
     CK(p_cuDeviceGetCount(&ndev));
     if (ndev == 0) return skip_no_gpu("no CUDA devices found", "ndev=0");
@@ -679,18 +686,19 @@ int main(int argc, char ** argv) {
         {
             const unsigned KQ = 256, MQ = 3, NQ = 2, LDQ = MQ;
             std::vector<uint8_t> wq(MQ * 144);
-            std::vector<float> wref(MQ * KQ), wout(KQ);
+            const unsigned DQ_N = 2 * KQ;
+            std::vector<float> wref(MQ * KQ), wout(DQ_N);
             for (unsigned m = 0; m < MQ; ++m) make_q4_K_block(wq.data() + m * 144, m + 1, wref, m * KQ);
 
             CUdeviceptr dwq = 0, dwo = 0;
             CK(p_cuMemAlloc(&dwq, wq.size()));
-            CK(p_cuMemAlloc(&dwo, KQ * 4));
+            CK(p_cuMemAlloc(&dwo, DQ_N * 4));
             CK(p_cuMemcpyHtoD(dwq, wq.data(), wq.size()));
             CK(p_cuModuleGetFunction(&fn, mod, "sm11_dequant_q4_K"));
-            unsigned nel = KQ;
-            { void * args[] = { &dwo, &dwq, &nel }; CK(p_cuLaunchKernel(fn, 1, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr)); }
-            CK(p_cuMemcpyDtoH(wout.data(), dwo, KQ * 4));
-            std::vector<float> wref0(wref.begin(), wref.begin() + KQ);
+            unsigned nel = DQ_N;
+            { void * args[] = { &dwo, &dwq, &nel }; CK(p_cuLaunchKernel(fn, 2, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr)); }
+            CK(p_cuMemcpyDtoH(wout.data(), dwo, DQ_N * 4));
+            std::vector<float> wref0(wref.begin(), wref.begin() + DQ_N);
             fails += check_vec("sm11_dequant_q4_K", wout, wref0, 1e-4f);
             ++total;
 
@@ -788,22 +796,23 @@ int main(int argc, char ** argv) {
             CUdeviceptr dxq = 0, dyq = 0, dwo = 0;
             CK(p_cuMemAlloc(&dxq, xq.size() * 4));
             CK(p_cuMemAlloc(&dyq, MQ * NQ * 4));
-            CK(p_cuMemAlloc(&dwo, KQ * 4));
+            const unsigned DQ_N = 2 * KQ;
+            CK(p_cuMemAlloc(&dwo, DQ_N * 4));
             CK(p_cuMemcpyHtoD(dxq, xq.data(), xq.size() * 4));
 
             // Q5_K
             {
                 std::vector<uint8_t> wq(MQ * 176);
-                std::vector<float> wref(MQ * KQ), wout(KQ), yq(MQ * NQ), yq_ref(MQ * NQ, 0.0f);
+                std::vector<float> wref(MQ * KQ), wout(DQ_N), yq(MQ * NQ), yq_ref(MQ * NQ, 0.0f);
                 for (unsigned m = 0; m < MQ; ++m) make_q5_K_block(wq.data() + m * 176, m + 1, wref, m * KQ);
                 CUdeviceptr dwq = 0;
                 CK(p_cuMemAlloc(&dwq, wq.size()));
                 CK(p_cuMemcpyHtoD(dwq, wq.data(), wq.size()));
-                unsigned nel = KQ;
+                unsigned nel = DQ_N;
                 CK(p_cuModuleGetFunction(&fn, mod, "sm11_dequant_q5_K"));
-                { void * args[] = { &dwo, &dwq, &nel }; CK(p_cuLaunchKernel(fn, 1, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr)); }
-                CK(p_cuMemcpyDtoH(wout.data(), dwo, KQ * 4));
-                std::vector<float> wref0(wref.begin(), wref.begin() + KQ);
+                { void * args[] = { &dwo, &dwq, &nel }; CK(p_cuLaunchKernel(fn, 2, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr)); }
+                CK(p_cuMemcpyDtoH(wout.data(), dwo, DQ_N * 4));
+                std::vector<float> wref0(wref.begin(), wref.begin() + DQ_N);
                 fails += check_vec("sm11_dequant_q5_K", wout, wref0, 1e-4f);
                 ++total;
 
@@ -825,16 +834,16 @@ int main(int argc, char ** argv) {
             // Q6_K
             {
                 std::vector<uint8_t> wq(MQ * 210);
-                std::vector<float> wref(MQ * KQ), wout(KQ), yq(MQ * NQ), yq_ref(MQ * NQ, 0.0f);
+                std::vector<float> wref(MQ * KQ), wout(DQ_N), yq(MQ * NQ), yq_ref(MQ * NQ, 0.0f);
                 for (unsigned m = 0; m < MQ; ++m) make_q6_K_block(wq.data() + m * 210, m + 1, wref, m * KQ);
                 CUdeviceptr dwq = 0;
                 CK(p_cuMemAlloc(&dwq, wq.size()));
                 CK(p_cuMemcpyHtoD(dwq, wq.data(), wq.size()));
-                unsigned nel = KQ;
+                unsigned nel = DQ_N;
                 CK(p_cuModuleGetFunction(&fn, mod, "sm11_dequant_q6_K"));
-                { void * args[] = { &dwo, &dwq, &nel }; CK(p_cuLaunchKernel(fn, 1, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr)); }
-                CK(p_cuMemcpyDtoH(wout.data(), dwo, KQ * 4));
-                std::vector<float> wref0(wref.begin(), wref.begin() + KQ);
+                { void * args[] = { &dwo, &dwq, &nel }; CK(p_cuLaunchKernel(fn, 2, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr)); }
+                CK(p_cuMemcpyDtoH(wout.data(), dwo, DQ_N * 4));
+                std::vector<float> wref0(wref.begin(), wref.begin() + DQ_N);
                 fails += check_vec("sm11_dequant_q6_K", wout, wref0, 1e-4f);
                 ++total;
 

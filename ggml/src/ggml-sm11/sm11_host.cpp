@@ -345,6 +345,8 @@ bool sm11_host_fallback(ggml_tensor * node, bool dst_dev, bool s0_dev, bool s1_d
         std::vector<float> y((size_t) ggml_nelements(node));
         const int64_t nc = src0->ne[0];
         size_t k = 0;
+        if (nc < 0 || node->ne[2] > src0->ne[2] || node->ne[3] > src0->ne[3]) return false;
+        const size_t row_bytes = (size_t) nc * sizeof(float);
         for (int64_t i3 = 0; i3 < node->ne[3]; ++i3) {
             for (int64_t i2 = 0; i2 < node->ne[2]; ++i2) {
                 for (int64_t i1 = 0; i1 < node->ne[1]; ++i1) {
@@ -354,7 +356,9 @@ bool sm11_host_fallback(ggml_tensor * node, bool dst_dev, bool s0_dev, bool s1_d
                     if (row < 0 || row >= src0->ne[1]) return false;
                     if (src0->type == GGML_TYPE_F32) {
                         const size_t soff = (size_t) (row * src0->nb[1] + i2 * src0->nb[2] + i3 * src0->nb[3]);
-                        memcpy(y.data() + k, s0b.data() + soff, (size_t) nc * sizeof(float));
+                        if (soff > s0b.size() || row_bytes > s0b.size() - soff) return false;
+                        if (k + (size_t) nc > y.size()) return false;
+                        memcpy(y.data() + k, s0b.data() + soff, row_bytes);
                         k += (size_t) nc;
                     } else {
                         return false;
