@@ -183,7 +183,8 @@ llama_build(${LLAMA_CONTEXT_TEST_SRC})
 
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
-    llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama  ARGS ${PROJECT_SOURCE_DIR}/tests/pre-tokenizer)
+    # test-unicode uses std::thread; link pthread explicitly on FreeBSD.
+    llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama Threads::Threads ARGS ${PROJECT_SOURCE_DIR}/tests/pre-tokenizer)
     llama_build_and_test(test-sampling.cpp  LABEL behavior)
     llama_build_and_test(test-reasoning-budget.cpp  LABEL behavior)
     llama_build_and_test(test-grammar-parser.cpp  LABEL behavior  LINK llama)
@@ -465,4 +466,8 @@ llama_build(test-export-graph-ops.cpp)
 if (TARGET gguf-model-data)
     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
     target_compile_definitions(test-export-graph-ops PRIVATE LLAMA_HF_FETCH)
+endif()
+
+if (GGML_SM11 AND TARGET test_sm11_host)
+    add_test(NAME test-sm11-host COMMAND $<TARGET_FILE:test_sm11_host>)
 endif()

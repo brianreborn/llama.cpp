@@ -266,6 +266,7 @@ set   (GGML_SYCL_DEVICE_ARCH "" CACHE STRING
 option(GGML_OPENVINO                        "ggml: use OPENVINO"                              OFF)
 option(GGML_ET                              "ggml: use ET backend"                            OFF)
 option(GGML_ET_SYSEMU                       "ggml: use ET backend via sysemu"                 OFF)
+option(GGML_SM11                            "ggml: use SM11 (CUDA 6.5 / G84 PTX) backend"     OFF)
 
 option(GGML_OPENCL                          "ggml: use OpenCL"                                OFF)
 option(GGML_OPENCL_PROFILING                "ggml: use OpenCL profiling (increases overhead)" OFF)
