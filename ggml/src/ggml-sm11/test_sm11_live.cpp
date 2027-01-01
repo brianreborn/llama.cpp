@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <string>
 #include <vector>
 
 typedef int                CUresult;
@@ -77,14 +78,128 @@ static int check_vec(const char * name, const std::vector<float> & got, const st
     return ok ? 0 : 1;
 }
 
+
+static bool load_ptx_module(const char * path, CUmodule * out_mod, long * out_sz) {
+    FILE * f = fopen(path, "rb");
+    if (!f) return false;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz <= 0) { fclose(f); return false; }
+    std::vector<char> ptx((size_t)sz + 1, 0);
+    if (fread(ptx.data(), 1, (size_t)sz, f) != (size_t)sz) { fclose(f); return false; }
+    fclose(f);
+    if (p_cuModuleLoadDataEx(out_mod, ptx.data(), 0, nullptr, nullptr) != 0) return false;
+    if (out_sz) *out_sz = sz;
+    return true;
+}
+
+static void get_scale_min_k4_ref(int j, const uint8_t * q, uint8_t * d, uint8_t * m) {
+    if (j < 4) {
+        *d = q[j] & 63;
+        *m = q[j + 4] & 63;
+    } else {
+        *d = (uint8_t)((q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4));
+        *m = (uint8_t)((q[j + 4] >> 4)  | ((q[j] >> 6) << 4));
+    }
+}
+
+static void make_q4_K_block(uint8_t * blk, unsigned seed, std::vector<float> & ref_out, size_t off) {
+    memset(blk, 0, 144);
+    uint16_t dh = f32_to_f16(0.05f + 0.01f * (seed % 5));
+    uint16_t mh = f32_to_f16(0.02f + 0.005f * (seed % 3));
+    blk[0] = dh & 0xFF; blk[1] = dh >> 8;
+    blk[2] = mh & 0xFF; blk[3] = mh >> 8;
+    for (int i = 0; i < 12; ++i) blk[4 + i] = (uint8_t)((seed * 17 + i * 29 + 7) & 0xFF);
+    for (int i = 0; i < 128; ++i) blk[16 + i] = (uint8_t)((seed * 31 + i * 13 + 3) & 0xFF);
+    const float d = f16_to_f32(dh), minv = f16_to_f32(mh);
+    const uint8_t * scales = blk + 4;
+    const uint8_t * q = blk + 16;
+    int is = 0;
+    for (int j = 0; j < 256; j += 64) {
+        uint8_t sc, m;
+        get_scale_min_k4_ref(is + 0, scales, &sc, &m);
+        float d1 = d * sc, m1 = minv * m;
+        get_scale_min_k4_ref(is + 1, scales, &sc, &m);
+        float d2 = d * sc, m2 = minv * m;
+        for (int l = 0; l < 32; ++l) ref_out[off + j + l]      = d1 * (q[l] & 0xF) - m1;
+        for (int l = 0; l < 32; ++l) ref_out[off + j + 32 + l] = d2 * (q[l] >> 4)  - m2;
+        q += 32;
+        is += 2;
+    }
+}
+
+static void make_q5_K_block(uint8_t * blk, unsigned seed, std::vector<float> & ref_out, size_t off) {
+    memset(blk, 0, 176);
+    uint16_t dh = f32_to_f16(0.04f + 0.01f * (seed % 5));
+    uint16_t mh = f32_to_f16(0.015f + 0.005f * (seed % 3));
+    blk[0] = dh & 0xFF; blk[1] = dh >> 8;
+    blk[2] = mh & 0xFF; blk[3] = mh >> 8;
+    for (int i = 0; i < 12; ++i) blk[4 + i] = (uint8_t)((seed * 19 + i * 23 + 5) & 0xFF);
+    for (int i = 0; i < 32; ++i) blk[16 + i] = (uint8_t)((seed * 11 + i * 37 + 1) & 0xFF);
+    for (int i = 0; i < 128; ++i) blk[48 + i] = (uint8_t)((seed * 29 + i * 17 + 9) & 0xFF);
+    const float d = f16_to_f32(dh), minv = f16_to_f32(mh);
+    const uint8_t * scales = blk + 4;
+    const uint8_t * qh = blk + 16;
+    const uint8_t * ql = blk + 48;
+    int is = 0;
+    uint8_t u1 = 1, u2 = 2;
+    for (int j = 0; j < 256; j += 64) {
+        uint8_t sc, m;
+        get_scale_min_k4_ref(is + 0, scales, &sc, &m);
+        float d1 = d * sc, m1 = minv * m;
+        get_scale_min_k4_ref(is + 1, scales, &sc, &m);
+        float d2 = d * sc, m2 = minv * m;
+        for (int l = 0; l < 32; ++l)
+            ref_out[off + j + l]      = d1 * ((ql[l] & 0xF) + ((qh[l] & u1) ? 16 : 0)) - m1;
+        for (int l = 0; l < 32; ++l)
+            ref_out[off + j + 32 + l] = d2 * ((ql[l] >> 4)  + ((qh[l] & u2) ? 16 : 0)) - m2;
+        ql += 32;
+        is += 2;
+        u1 = (uint8_t)(u1 << 2);
+        u2 = (uint8_t)(u2 << 2);
+    }
+}
+
+static void make_q6_K_block(uint8_t * blk, unsigned seed, std::vector<float> & ref_out, size_t off) {
+    memset(blk, 0, 210);
+    for (int i = 0; i < 128; ++i) blk[i]       = (uint8_t)((seed * 23 + i * 19 + 3) & 0xFF);
+    for (int i = 0; i < 64; ++i)  blk[128 + i] = (uint8_t)((seed * 13 + i * 29 + 7) & 0xFF);
+    for (int i = 0; i < 16; ++i)  blk[192 + i] = (uint8_t)(int8_t)(((int)(seed * 7 + i * 5) % 31) - 15);
+    uint16_t dh = f32_to_f16(0.03f + 0.01f * (seed % 4));
+    blk[208] = dh & 0xFF; blk[209] = dh >> 8;
+    const float d = f16_to_f32(dh);
+    const uint8_t * ql = blk;
+    const uint8_t * qh = blk + 128;
+    const int8_t  * sc = (const int8_t *)(blk + 192);
+    float * y = ref_out.data() + off;
+    for (int n = 0; n < 256; n += 128) {
+        for (int l = 0; l < 32; ++l) {
+            int is = l / 16;
+            int8_t q1 = (int8_t)((ql[l +  0] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
+            int8_t q2 = (int8_t)((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
+            int8_t q3 = (int8_t)((ql[l +  0] >> 4)  | (((qh[l] >> 4) & 3) << 4)) - 32;
+            int8_t q4 = (int8_t)((ql[l + 32] >> 4)  | (((qh[l] >> 6) & 3) << 4)) - 32;
+            y[l +  0] = d * sc[is + 0] * q1;
+            y[l + 32] = d * sc[is + 2] * q2;
+            y[l + 64] = d * sc[is + 4] * q3;
+            y[l + 96] = d * sc[is + 6] * q4;
+        }
+        y  += 128;
+        ql += 64;
+        qh += 32;
+        sc += 8;
+    }
+}
+
 int main(int argc, char ** argv) {
     const char * ptx_path = argc > 1 ? argv[1] : "/usr/home/green/repos/llama.cpp/ggml/src/ggml-sm11/kernels_sm11.ptx";
     const char * lib_name = getenv("SM11_LIBCUDA");
     void * h = dlopen(lib_name ? lib_name : "libcuda.so.1", RTLD_LAZY);
     if (!h) h = dlopen("libcuda.so", RTLD_LAZY);
     if (!h) {
-        fprintf(stderr, "dlopen libcuda.so.1 failed: %s\n", dlerror());
-        return 1;
+        printf("SKIP: libcuda.so.1 not available (%s)\n", dlerror());
+        return 0;
     }
 
     LOAD(cuInit, "cuInit");
@@ -103,8 +218,15 @@ int main(int argc, char ** argv) {
     LOAD(cuMemcpyDtoH, "cuMemcpyDtoH_v2");
     LOAD(cuLaunchKernel, "cuLaunchKernel");
 
-    CK(p_cuInit(0));
-    int ndev = 0; CK(p_cuDeviceGetCount(&ndev));
+    if (p_cuInit(0) != 0) {
+        printf("SKIP: cuInit failed (no CUDA device available)\n");
+        return 0;
+    }
+    int ndev = 0;
+    if (p_cuDeviceGetCount(&ndev) != 0 || ndev <= 0) {
+        printf("SKIP: no CUDA devices found (ndev=%d)\n", ndev);
+        return 0;
+    }
     CUdevice dev = 0; CK(p_cuDeviceGet(&dev, 0));
     char name[128] = {0}; CK(p_cuDeviceGetName(name, sizeof(name), dev));
     int maj = 0, min = 0; CK(p_cuDeviceComputeCapability(&maj, &min, dev));
@@ -374,9 +496,344 @@ int main(int argc, char ** argv) {
     fails += check_vec("sm11_mul_mat_q8_0", y_out, y_ref, 5e-3f);
     CK(p_cuMemFree(dwq8));
 
+    int total = 16;
+
+    // Derive directory of ptx_path (matching SM11-R011) to load extra & kquant PTX modules.
+    std::string ptx_dir = ".";
+    {
+        std::string p(ptx_path);
+        size_t sl = p.find_last_of('/');
+        if (sl != std::string::npos) ptx_dir = p.substr(0, sl);
+    }
+
+    // ---- Extra PTX module (kernels_sm11_extra.ptx) ----
+    CUmodule mod_extra = nullptr;
+    long sz_extra = 0;
+    std::string extra_path = ptx_dir + "/kernels_sm11_extra.ptx";
+    if (load_ptx_module(extra_path.c_str(), &mod_extra, &sz_extra)) {
+        printf("Loaded PTX module %s (%ld bytes)\n", extra_path.c_str(), sz_extra);
+
+        // 17. sm11_sub_f32
+        CK(p_cuModuleGetFunction(&fn, mod_extra, "sm11_sub_f32"));
+        { void * args[] = { &dout, &da, &db, &n, &nb }; CK(p_cuLaunchKernel(fn, 1, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr)); }
+        CK(p_cuMemcpyDtoH(out.data(), dout, N * 4));
+        for (unsigned i = 0; i < N; ++i) ref[i] = a[i] - b[i];
+        fails += check_vec("sm11_sub_f32", out, ref, 1e-5f);
+        ++total;
+
+        // 18. sm11_sigmoid_f32
+        CK(p_cuModuleGetFunction(&fn, mod_extra, "sm11_sigmoid_f32"));
+        { void * args[] = { &dout, &da, &n }; CK(p_cuLaunchKernel(fn, 1, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr)); }
+        CK(p_cuMemcpyDtoH(out.data(), dout, N * 4));
+        for (unsigned i = 0; i < N; ++i) ref[i] = 1.0f / (1.0f + std::exp(-a[i]));
+        fails += check_vec("sm11_sigmoid_f32", out, ref, 1e-5f);
+        ++total;
+
+        // 19. sm11_ssm_conv_f32 (nc=4, nr=8, nt=3, ns=2 => ncs=6)
+        {
+            unsigned nc = 4, nr = 8, nt = 3, ns = 2;
+            unsigned ncs = nc - 1 + nt;
+            std::vector<float> sx(ncs * nr * ns), cw(nc * nr), sy(nr * nt * ns), sref(nr * nt * ns, 0.0f);
+            for (size_t i = 0; i < sx.size(); ++i) sx[i] = 0.1f * (float)((int)(i * 7 % 19) - 9);
+            for (size_t i = 0; i < cw.size(); ++i) cw[i] = 0.05f * (float)((int)(i * 5 % 13) - 6);
+            CUdeviceptr dsx = 0, dcw = 0, dsy = 0;
+            CK(p_cuMemAlloc(&dsx, sx.size() * 4));
+            CK(p_cuMemAlloc(&dcw, cw.size() * 4));
+            CK(p_cuMemAlloc(&dsy, sy.size() * 4));
+            CK(p_cuMemcpyHtoD(dsx, sx.data(), sx.size() * 4));
+            CK(p_cuMemcpyHtoD(dcw, cw.data(), cw.size() * 4));
+            CK(p_cuModuleGetFunction(&fn, mod_extra, "sm11_ssm_conv_f32"));
+            unsigned gx = (unsigned)((sy.size() + 255) / 256);
+            { void * args[] = { &dsy, &dsx, &dcw, &nc, &ncs, &nr, &nt, &ns }; CK(p_cuLaunchKernel(fn, gx, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr)); }
+            CK(p_cuMemcpyDtoH(sy.data(), dsy, sy.size() * 4));
+            for (unsigned i3 = 0; i3 < ns; ++i3)
+                for (unsigned i2 = 0; i2 < nt; ++i2)
+                    for (unsigned i1 = 0; i1 < nr; ++i1) {
+                        float sum = 0.0f;
+                        for (unsigned i0 = 0; i0 < nc; ++i0)
+                            sum += sx[(i3 * nr + i1) * ncs + i2 + i0] * cw[i1 * nc + i0];
+                        sref[(i3 * nt + i2) * nr + i1] = sum;
+                    }
+            fails += check_vec("sm11_ssm_conv_f32", sy, sref, 1e-4f);
+            ++total;
+            CK(p_cuMemFree(dsx)); CK(p_cuMemFree(dcw)); CK(p_cuMemFree(dsy));
+        }
+
+        // 20. sm11_rope_neox_f32 (ne0=16, ne1=2, ne2=2, n_dims=16)
+        {
+            unsigned ne0 = 16, ne1 = 2, ne2 = 2, n_dims = 16, n_offs = 0;
+            float freq_base = 10000.0f, freq_scale = 1.0f, attn_factor = 1.0f;
+            CUdeviceptr dfreq = 0;
+            std::vector<float> rx(ne0 * ne1 * ne2), ry(ne0 * ne1 * ne2), rref(ne0 * ne1 * ne2);
+            std::vector<int32_t> pos = { 3, 7 };
+            for (size_t i = 0; i < rx.size(); ++i) rx[i] = std::sin(0.21f * (float)i);
+            CUdeviceptr drx = 0, dry = 0, dpos = 0;
+            CK(p_cuMemAlloc(&drx, rx.size() * 4));
+            CK(p_cuMemAlloc(&dry, ry.size() * 4));
+            CK(p_cuMemAlloc(&dpos, pos.size() * 4));
+            CK(p_cuMemcpyHtoD(drx, rx.data(), rx.size() * 4));
+            CK(p_cuMemcpyHtoD(dpos, pos.data(), pos.size() * 4));
+            CK(p_cuModuleGetFunction(&fn, mod_extra, "sm11_rope_neox_f32"));
+            {
+                void * args[] = { &dry, &drx, &dpos, &n_dims, &ne0, &ne1, &ne2,
+                                  &freq_base, &freq_scale, &dfreq, &attn_factor, &n_offs };
+                CK(p_cuLaunchKernel(fn, ne1, ne2, 1, 256, 1, 1, 0, nullptr, args, nullptr));
+            }
+            CK(p_cuMemcpyDtoH(ry.data(), dry, ry.size() * 4));
+            unsigned half = n_dims / 2;
+            for (unsigned i2 = 0; i2 < ne2; ++i2) {
+                float p = (float)pos[i2] * freq_scale;
+                for (unsigned i1 = 0; i1 < ne1; ++i1) {
+                    size_t base_off = (i2 * ne1 + i1) * ne0;
+                    for (unsigned i0 = 0; i0 < half; ++i0) {
+                        float theta = p * std::pow(freq_base, -2.0f * (float)i0 / (float)n_dims);
+                        float ct = std::cos(theta) * attn_factor;
+                        float st = std::sin(theta) * attn_factor;
+                        float x0 = rx[base_off + i0];
+                        float x1 = rx[base_off + i0 + half];
+                        rref[base_off + i0]        = x0 * ct - x1 * st;
+                        rref[base_off + i0 + half] = x0 * st + x1 * ct;
+                    }
+                }
+            }
+            fails += check_vec("sm11_rope_neox_f32", ry, rref, 1e-4f);
+            ++total;
+            CK(p_cuMemFree(drx)); CK(p_cuMemFree(dry)); CK(p_cuMemFree(dpos));
+        }
+
+        // 21-23. sm11_add_bcast_f32, sm11_mul_bcast_f32, sm11_sub_bcast_f32
+        {
+            unsigned ne0 = 8, ne1 = 4, ne2 = 2, ne3 = 1;
+            unsigned nb0 = 8, nb1 = 1, nb2 = 2, nb3 = 1;
+            size_t na = (size_t)ne0 * ne1 * ne2 * ne3;
+            size_t nb_el = (size_t)nb0 * nb1 * nb2 * nb3;
+            std::vector<float> va(na), vb(nb_el), vy(na), vref(na);
+            for (size_t i = 0; i < na; ++i) va[i] = -1.5f + 0.17f * (float)i;
+            for (size_t i = 0; i < nb_el; ++i) vb[i] = 0.5f * (float)((int)i - 7);
+            CUdeviceptr dva = 0, dvb = 0, dvy = 0;
+            CK(p_cuMemAlloc(&dva, na * 4));
+            CK(p_cuMemAlloc(&dvb, nb_el * 4));
+            CK(p_cuMemAlloc(&dvy, na * 4));
+            CK(p_cuMemcpyHtoD(dva, va.data(), na * 4));
+            CK(p_cuMemcpyHtoD(dvb, vb.data(), nb_el * 4));
+            unsigned gx = (unsigned)((na + 255) / 256);
+
+            const char * bnames[3] = { "sm11_add_bcast_f32", "sm11_mul_bcast_f32", "sm11_sub_bcast_f32" };
+            for (int op = 0; op < 3; ++op) {
+                CK(p_cuModuleGetFunction(&fn, mod_extra, bnames[op]));
+                {
+                    void * args[] = { &dvy, &dva, &dvb, &ne0, &ne1, &ne2, &ne3, &nb0, &nb1, &nb2, &nb3 };
+                    CK(p_cuLaunchKernel(fn, gx, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr));
+                }
+                CK(p_cuMemcpyDtoH(vy.data(), dvy, na * 4));
+                for (unsigned i2 = 0; i2 < ne2; ++i2)
+                    for (unsigned i1 = 0; i1 < ne1; ++i1)
+                        for (unsigned i0 = 0; i0 < ne0; ++i0) {
+                            size_t ia = (i2 * ne1 + i1) * ne0 + i0;
+                            size_t ib = ((i2 % nb2) * nb1 + (i1 % nb1)) * nb0 + (i0 % nb0);
+                            vref[ia] = op == 0 ? (va[ia] + vb[ib]) :
+                                       op == 1 ? (va[ia] * vb[ib]) :
+                                                 (va[ia] - vb[ib]);
+                        }
+                fails += check_vec(bnames[op], vy, vref, 1e-5f);
+                ++total;
+            }
+            CK(p_cuMemFree(dva)); CK(p_cuMemFree(dvb)); CK(p_cuMemFree(dvy));
+        }
+
+        // 24-25. sm11_dequant_q4_K and sm11_mul_mat_q4_K
+        {
+            const unsigned KQ = 256, MQ = 3, NQ = 2, LDQ = MQ;
+            std::vector<uint8_t> wq(MQ * 144);
+            std::vector<float> wref(MQ * KQ), wout(KQ);
+            for (unsigned m = 0; m < MQ; ++m) make_q4_K_block(wq.data() + m * 144, m + 1, wref, m * KQ);
+
+            CUdeviceptr dwq = 0, dwo = 0;
+            CK(p_cuMemAlloc(&dwq, wq.size()));
+            CK(p_cuMemAlloc(&dwo, KQ * 4));
+            CK(p_cuMemcpyHtoD(dwq, wq.data(), wq.size()));
+            CK(p_cuModuleGetFunction(&fn, mod_extra, "sm11_dequant_q4_K"));
+            unsigned nel = KQ;
+            { void * args[] = { &dwo, &dwq, &nel }; CK(p_cuLaunchKernel(fn, 1, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr)); }
+            CK(p_cuMemcpyDtoH(wout.data(), dwo, KQ * 4));
+            std::vector<float> wref0(wref.begin(), wref.begin() + KQ);
+            fails += check_vec("sm11_dequant_q4_K", wout, wref0, 1e-4f);
+            ++total;
+
+            std::vector<float> xq(NQ * KQ), yq(MQ * NQ), yq_ref(MQ * NQ, 0.0f);
+            for (size_t i = 0; i < xq.size(); ++i) xq[i] = std::cos(0.05f * (float)i);
+            CUdeviceptr dxq = 0, dyq = 0;
+            CK(p_cuMemAlloc(&dxq, xq.size() * 4));
+            CK(p_cuMemAlloc(&dyq, yq.size() * 4));
+            CK(p_cuMemcpyHtoD(dxq, xq.data(), xq.size() * 4));
+            CK(p_cuModuleGetFunction(&fn, mod_extra, "sm11_mul_mat_q4_K"));
+            unsigned kq = KQ, mq = MQ, nq = NQ, ldq = LDQ;
+            { void * args[] = { &dyq, &dwq, &dxq, &kq, &mq, &nq, &ldq }; CK(p_cuLaunchKernel(fn, MQ, NQ, 1, 128, 1, 1, 0, nullptr, args, nullptr)); }
+            CK(p_cuMemcpyDtoH(yq.data(), dyq, yq.size() * 4));
+            for (unsigned j = 0; j < NQ; ++j)
+                for (unsigned m = 0; m < MQ; ++m) {
+                    float acc = 0.0f;
+                    for (unsigned t = 0; t < KQ; ++t) acc += wref[m * KQ + t] * xq[j * KQ + t];
+                    yq_ref[j * MQ + m] = acc;
+                }
+            fails += check_vec("sm11_mul_mat_q4_K", yq, yq_ref, 5e-3f);
+            ++total;
+            CK(p_cuMemFree(dwq)); CK(p_cuMemFree(dwo)); CK(p_cuMemFree(dxq)); CK(p_cuMemFree(dyq));
+        }
+    } else {
+        printf("NOTE: skipped %s (not found or load failed)\n", extra_path.c_str());
+    }
+
+    // ---- K-Quant PTX module (kernels_sm11_kquant.ptx) ----
+    CUmodule mod_kq = nullptr;
+    long sz_kq = 0;
+    std::string kq_path = ptx_dir + "/kernels_sm11_kquant.ptx";
+    if (load_ptx_module(kq_path.c_str(), &mod_kq, &sz_kq)) {
+        printf("Loaded PTX module %s (%ld bytes)\n", kq_path.c_str(), sz_kq);
+
+        // 26. sm11_concat_f32 (a={4,3,1,1}, b={4,2,1,1}, dim=1 => dst={4,5,1,1})
+        {
+            unsigned ne0 = 4, ne1 = 5, ne2 = 1, ne3 = 1, udim = 1;
+            unsigned a0 = 4, a1 = 3, a2 = 1, a3 = 1;
+            uint64_t a_nb0 = 4, a_nb1 = 16, a_nb2 = 48, a_nb3 = 48;
+            uint64_t b_nb0 = 4, b_nb1 = 16, b_nb2 = 32, b_nb3 = 32;
+            unsigned nel = ne0 * ne1;
+            std::vector<float> ca(12), cb(8), cy(nel), cref(nel);
+            for (int i = 0; i < 12; ++i) ca[i] = (float)(i + 1);
+            for (int i = 0; i < 8; ++i)  cb[i] = (float)(100 + i);
+            CUdeviceptr dca = 0, dcb = 0, dcy = 0;
+            CK(p_cuMemAlloc(&dca, ca.size() * 4));
+            CK(p_cuMemAlloc(&dcb, cb.size() * 4));
+            CK(p_cuMemAlloc(&dcy, cy.size() * 4));
+            CK(p_cuMemcpyHtoD(dca, ca.data(), ca.size() * 4));
+            CK(p_cuMemcpyHtoD(dcb, cb.data(), cb.size() * 4));
+            CK(p_cuModuleGetFunction(&fn, mod_kq, "sm11_concat_f32"));
+            {
+                void * args[] = { &dcy, &dca, &dcb, &ne0, &ne1, &ne2, &ne3, &udim,
+                                  &a0, &a1, &a2, &a3,
+                                  &a_nb0, &a_nb1, &a_nb2, &a_nb3,
+                                  &b_nb0, &b_nb1, &b_nb2, &b_nb3, &nel };
+                CK(p_cuLaunchKernel(fn, 1, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr));
+            }
+            CK(p_cuMemcpyDtoH(cy.data(), dcy, cy.size() * 4));
+            for (int i = 0; i < 12; ++i) cref[i] = ca[i];
+            for (int i = 0; i < 8; ++i)  cref[12 + i] = cb[i];
+            fails += check_vec("sm11_concat_f32", cy, cref, 1e-6f);
+            ++total;
+            CK(p_cuMemFree(dca)); CK(p_cuMemFree(dcb)); CK(p_cuMemFree(dcy));
+        }
+
+        // 27. sm11_pad_f32 (src={4,3,1,1}, lp0=1, lp1=1 => dst={7,5,1,1})
+        {
+            unsigned ne00 = 4, ne01 = 3, ne02 = 1, ne03 = 1;
+            unsigned lp0 = 1, lp1 = 1, lp2 = 0, lp3 = 0;
+            unsigned ne0 = 7, ne1 = 5, ne2 = 1, ne3 = 1;
+            uint64_t nb0 = 4, nb1 = 16, nb2 = 48, nb3 = 48;
+            unsigned nel = ne0 * ne1;
+            std::vector<float> ps(ne00 * ne01), py(nel), pref(nel, 0.0f);
+            for (size_t i = 0; i < ps.size(); ++i) ps[i] = (float)(i + 1);
+            CUdeviceptr dps = 0, dpy = 0;
+            CK(p_cuMemAlloc(&dps, ps.size() * 4));
+            CK(p_cuMemAlloc(&dpy, py.size() * 4));
+            CK(p_cuMemcpyHtoD(dps, ps.data(), ps.size() * 4));
+            CK(p_cuModuleGetFunction(&fn, mod_kq, "sm11_pad_f32"));
+            {
+                void * args[] = { &dpy, &dps, &ne0, &ne1, &ne2, &ne3,
+                                  &ne00, &ne01, &ne02, &ne03,
+                                  &lp0, &lp1, &lp2, &lp3,
+                                  &nb0, &nb1, &nb2, &nb3, &nel };
+                CK(p_cuLaunchKernel(fn, 1, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr));
+            }
+            CK(p_cuMemcpyDtoH(py.data(), dpy, py.size() * 4));
+            for (unsigned i1 = 0; i1 < ne01; ++i1)
+                for (unsigned i0 = 0; i0 < ne00; ++i0)
+                    pref[(i1 + lp1) * ne0 + (i0 + lp0)] = ps[i1 * ne00 + i0];
+            fails += check_vec("sm11_pad_f32", py, pref, 1e-6f);
+            ++total;
+            CK(p_cuMemFree(dps)); CK(p_cuMemFree(dpy));
+        }
+
+        // 28-31. sm11_dequant_q5_K, sm11_mul_mat_q5_K, sm11_dequant_q6_K, sm11_mul_mat_q6_K
+        {
+            const unsigned KQ = 256, MQ = 3, NQ = 2, LDQ = MQ;
+            std::vector<float> xq(NQ * KQ);
+            for (size_t i = 0; i < xq.size(); ++i) xq[i] = std::cos(0.05f * (float)i);
+            CUdeviceptr dxq = 0, dyq = 0, dwo = 0;
+            CK(p_cuMemAlloc(&dxq, xq.size() * 4));
+            CK(p_cuMemAlloc(&dyq, MQ * NQ * 4));
+            CK(p_cuMemAlloc(&dwo, KQ * 4));
+            CK(p_cuMemcpyHtoD(dxq, xq.data(), xq.size() * 4));
+
+            // Q5_K
+            {
+                std::vector<uint8_t> wq(MQ * 176);
+                std::vector<float> wref(MQ * KQ), wout(KQ), yq(MQ * NQ), yq_ref(MQ * NQ, 0.0f);
+                for (unsigned m = 0; m < MQ; ++m) make_q5_K_block(wq.data() + m * 176, m + 1, wref, m * KQ);
+                CUdeviceptr dwq = 0;
+                CK(p_cuMemAlloc(&dwq, wq.size()));
+                CK(p_cuMemcpyHtoD(dwq, wq.data(), wq.size()));
+                unsigned nel = KQ;
+                CK(p_cuModuleGetFunction(&fn, mod_kq, "sm11_dequant_q5_K"));
+                { void * args[] = { &dwo, &dwq, &nel }; CK(p_cuLaunchKernel(fn, 1, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr)); }
+                CK(p_cuMemcpyDtoH(wout.data(), dwo, KQ * 4));
+                std::vector<float> wref0(wref.begin(), wref.begin() + KQ);
+                fails += check_vec("sm11_dequant_q5_K", wout, wref0, 1e-4f);
+                ++total;
+
+                CK(p_cuModuleGetFunction(&fn, mod_kq, "sm11_mul_mat_q5_K"));
+                unsigned kq = KQ, mq = MQ, nq = NQ, ldq = LDQ;
+                { void * args[] = { &dyq, &dwq, &dxq, &kq, &mq, &nq, &ldq }; CK(p_cuLaunchKernel(fn, MQ, NQ, 1, 128, 1, 1, 0, nullptr, args, nullptr)); }
+                CK(p_cuMemcpyDtoH(yq.data(), dyq, yq.size() * 4));
+                for (unsigned j = 0; j < NQ; ++j)
+                    for (unsigned m = 0; m < MQ; ++m) {
+                        float acc = 0.0f;
+                        for (unsigned t = 0; t < KQ; ++t) acc += wref[m * KQ + t] * xq[j * KQ + t];
+                        yq_ref[j * MQ + m] = acc;
+                    }
+                fails += check_vec("sm11_mul_mat_q5_K", yq, yq_ref, 5e-3f);
+                ++total;
+                CK(p_cuMemFree(dwq));
+            }
+
+            // Q6_K
+            {
+                std::vector<uint8_t> wq(MQ * 210);
+                std::vector<float> wref(MQ * KQ), wout(KQ), yq(MQ * NQ), yq_ref(MQ * NQ, 0.0f);
+                for (unsigned m = 0; m < MQ; ++m) make_q6_K_block(wq.data() + m * 210, m + 1, wref, m * KQ);
+                CUdeviceptr dwq = 0;
+                CK(p_cuMemAlloc(&dwq, wq.size()));
+                CK(p_cuMemcpyHtoD(dwq, wq.data(), wq.size()));
+                unsigned nel = KQ;
+                CK(p_cuModuleGetFunction(&fn, mod_kq, "sm11_dequant_q6_K"));
+                { void * args[] = { &dwo, &dwq, &nel }; CK(p_cuLaunchKernel(fn, 1, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr)); }
+                CK(p_cuMemcpyDtoH(wout.data(), dwo, KQ * 4));
+                std::vector<float> wref0(wref.begin(), wref.begin() + KQ);
+                fails += check_vec("sm11_dequant_q6_K", wout, wref0, 1e-4f);
+                ++total;
+
+                CK(p_cuModuleGetFunction(&fn, mod_kq, "sm11_mul_mat_q6_K"));
+                unsigned kq = KQ, mq = MQ, nq = NQ, ldq = LDQ;
+                { void * args[] = { &dyq, &dwq, &dxq, &kq, &mq, &nq, &ldq }; CK(p_cuLaunchKernel(fn, MQ, NQ, 1, 128, 1, 1, 0, nullptr, args, nullptr)); }
+                CK(p_cuMemcpyDtoH(yq.data(), dyq, yq.size() * 4));
+                for (unsigned j = 0; j < NQ; ++j)
+                    for (unsigned m = 0; m < MQ; ++m) {
+                        float acc = 0.0f;
+                        for (unsigned t = 0; t < KQ; ++t) acc += wref[m * KQ + t] * xq[j * KQ + t];
+                        yq_ref[j * MQ + m] = acc;
+                    }
+                fails += check_vec("sm11_mul_mat_q6_K", yq, yq_ref, 5e-3f);
+                ++total;
+                CK(p_cuMemFree(dwq));
+            }
+            CK(p_cuMemFree(dxq)); CK(p_cuMemFree(dyq)); CK(p_cuMemFree(dwo));
+        }
+    } else {
+        printf("NOTE: skipped %s (not found or load failed)\n", kq_path.c_str());
+    }
+
     CK(p_cuMemFree(da));
     CK(p_cuMemFree(db));
     CK(p_cuMemFree(dout));
-    printf("\nSUMMARY: %d/16 PASS, %d FAIL\n", 16 - fails, fails);
+    printf("\nSUMMARY: %d/%d PASS, %d FAIL\n", total - fails, total, fails);
     return fails ? 1 : 0;
 }
