@@ -3731,6 +3731,33 @@ llm_graph_cb llama_context::graph_get_cb() const {
                 }
             }
         }
+
+        // Keep the LFM shortconv island (CONCAT/PAD/CONT/SSM_CONV) on SM11 so bx
+        // and conv_out stay on one buffer type across the GPU conv and nearby copies.
+        const char * place = getenv("SM11_SHORTCONV_PLACE");
+        const bool shortconv_place = !(place && place[0] == '0');
+        if (shortconv_place && il != -1 && name && strstr(name, ".conv.")) {
+            // Do not pin VIEW/RESHAPE/TRANSPOSE: those must stay on the source buffer.
+            const char * copy = getenv("SM11_SHORTCONV_COPY");
+            const bool copy_on = copy && copy[0] == '1';
+            const char * gpu_mm = getenv("SM11_GPU_MULMAT");
+            const bool mulmat_on = gpu_mm && gpu_mm[0] && gpu_mm[0] != '0';
+            const bool pin_compute =
+                cur->op == GGML_OP_SSM_CONV ||
+                (mulmat_on && cur->op == GGML_OP_MUL_MAT) ||
+                (copy_on && (cur->op == GGML_OP_CONCAT || cur->op == GGML_OP_PAD ||
+                             cur->op == GGML_OP_CONT || cur->op == GGML_OP_CPY ||
+                             cur->op == GGML_OP_DUP));
+            if (pin_compute) {
+                for (const auto & backend : backends) {
+                    const char * bname = ggml_backend_name(backend.get());
+                    if (bname && strstr(bname, "SM11") && ggml_backend_supports_op(backend.get(), cur)) {
+                        ggml_backend_sched_set_tensor_backend(sched.get(), cur, backend.get());
+                        break;
+                    }
+                }
+            }
+        }
     };
 }
 

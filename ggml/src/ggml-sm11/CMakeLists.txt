@@ -9,7 +9,23 @@ set(SM11_SOURCES
     sm11_hvvram.cpp
     sm11_host.cpp
     sm11_nvso.cpp
+    sm11_risky.cpp
 )
+
+option(GGML_SM11_RISKY_FENCE_COALESCE "SM11: skip idle GPU event polls (scheduler D2H)" ON)
+option(GGML_SM11_RISKY_GET_TENSOR_N "SM11: batched buffer get_tensor_n" ON)
+option(GGML_SM11_RISKY_SET_ROWS_HOST_INPLACE "SM11: SET_ROWS scatter on host HVVRAM" ON)
+option(GGML_SM11_RISKY_GET_ROWS_BATCH "SM11: packed GET_ROWS H2D / host dequant" ON)
+option(GGML_SM11_RISKY_STREAM_AHEAD "SM11: predict and stage the next HVVRAM weight" ON)
+option(GGML_SM11_RISKY_REORDER "SM11: result-preserving reorder of independent nodes" ON)
+
+macro(sm11_risky_def name opt)
+    if (${opt})
+        target_compile_definitions(ggml-sm11 PRIVATE ${name}=1)
+    else()
+        target_compile_definitions(ggml-sm11 PRIVATE ${name}=0)
+    endif()
+endmacro()
 
 if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     set(GGML_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
@@ -21,15 +37,28 @@ if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
         "${CMAKE_CURRENT_SOURCE_DIR}"
     )
     target_link_libraries(ggml-sm11 PRIVATE ${CMAKE_DL_LIBS})
+    sm11_risky_def(GGML_SM11_RISKY_FENCE_COALESCE GGML_SM11_RISKY_FENCE_COALESCE)
+    sm11_risky_def(GGML_SM11_RISKY_GET_TENSOR_N GGML_SM11_RISKY_GET_TENSOR_N)
+    sm11_risky_def(GGML_SM11_RISKY_SET_ROWS_HOST_INPLACE GGML_SM11_RISKY_SET_ROWS_HOST_INPLACE)
+    sm11_risky_def(GGML_SM11_RISKY_GET_ROWS_BATCH GGML_SM11_RISKY_GET_ROWS_BATCH)
+    sm11_risky_def(GGML_SM11_RISKY_STREAM_AHEAD GGML_SM11_RISKY_STREAM_AHEAD)
+    sm11_risky_def(GGML_SM11_RISKY_REORDER GGML_SM11_RISKY_REORDER)
 else()
     ggml_add_backend_library(ggml-sm11
         ${SM11_SOURCES}
         ggml-sm11.h
         sm11_iface.h
         sm11_host.h
+        sm11_risky.h
     )
     target_include_directories(ggml-sm11 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(ggml-sm11 PRIVATE ${CMAKE_DL_LIBS})
+    sm11_risky_def(GGML_SM11_RISKY_FENCE_COALESCE GGML_SM11_RISKY_FENCE_COALESCE)
+    sm11_risky_def(GGML_SM11_RISKY_GET_TENSOR_N GGML_SM11_RISKY_GET_TENSOR_N)
+    sm11_risky_def(GGML_SM11_RISKY_SET_ROWS_HOST_INPLACE GGML_SM11_RISKY_SET_ROWS_HOST_INPLACE)
+    sm11_risky_def(GGML_SM11_RISKY_GET_ROWS_BATCH GGML_SM11_RISKY_GET_ROWS_BATCH)
+    sm11_risky_def(GGML_SM11_RISKY_STREAM_AHEAD GGML_SM11_RISKY_STREAM_AHEAD)
+    sm11_risky_def(GGML_SM11_RISKY_REORDER GGML_SM11_RISKY_REORDER)
 endif()
 
 configure_file(

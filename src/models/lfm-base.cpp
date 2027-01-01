@@ -34,6 +34,7 @@ ggml_tensor * llm_build_lfm_base::build_lfm_shortconv(const llama_memory_recurre
                                          2 * chunk_size * ggml_element_size(bcx));
 
     auto * bx = ggml_transpose(ctx0, ggml_mul(ctx0, b, x));
+    cb(bx, "model.layers.{}.conv.bx_t", il);
 
     // read conv state
     auto * conv_state = mctx_recr->get_r_l(il);
@@ -43,11 +44,16 @@ ggml_tensor * llm_build_lfm_base::build_lfm_shortconv(const llama_memory_recurre
     // causal prepends the state, non-causal pads symmetrically for a centered window
     if (hparams.causal_attn) {
         bx = ggml_concat(ctx0, conv, bx, 0);
+        cb(bx, "model.layers.{}.conv.bx", il);
     } else {
         const int64_t pad = (hparams.n_shortconv_l_cache - 1) / 2;
         auto * left = ggml_cont(ctx0,
             ggml_view_3d(ctx0, conv, pad, n_embd, n_seqs, conv->nb[1], conv->nb[2], (d_conv - pad) * conv->nb[0]));
-        bx = ggml_pad_ext(ctx0, ggml_concat(ctx0, left, bx, 0), 0, pad, 0, 0, 0, 0, 0, 0);
+        cb(left, "model.layers.{}.conv.state_pad", il);
+        bx = ggml_concat(ctx0, left, bx, 0);
+        cb(bx, "model.layers.{}.conv.bx_cat", il);
+        bx = ggml_pad_ext(ctx0, bx, 0, pad, 0, 0, 0, 0, 0, 0);
+        cb(bx, "model.layers.{}.conv.bx", il);
     }
     GGML_ASSERT(bx->ne[0] > conv->ne[0]);
 
@@ -80,7 +86,9 @@ ggml_tensor * llm_build_lfm_base::build_lfm_shortconv(ggml_tensor * cur,
 
     // causal from a zero state
     auto * bx = ggml_cont(ctx0, ggml_transpose(ctx0, ggml_mul(ctx0, b, x)));
+    cb(bx, "model.layers.{}.conv.bx_c", il);
     bx = ggml_pad_ext(ctx0, bx, d_conv, 0, 0, 0, 0, 0, 0, 0);
+    cb(bx, "model.layers.{}.conv.bx", il);
 
     auto * conv_out = ggml_ssm_conv(ctx0, bx, model.layers[il].shortconv.conv);
     cb(conv_out, "model.layers.{}.conv.conv", il);
