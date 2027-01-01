@@ -71,10 +71,26 @@ static float max_err(const std::vector<float> & a, const std::vector<float> & b)
     return m;
 }
 
+static int g_checks_run = 0;
+static int g_checks_passed = 0;
+
+static int skip_no_gpu(const char * reason, const char * detail) {
+    const char * req = getenv("SM11_REQUIRE_GPU");
+    const bool required = req && req[0] && strcmp(req, "0") != 0;
+    if (required) {
+        fprintf(stderr, "FAIL: %s (%s); SM11_REQUIRE_GPU requires a CUDA device\n", reason, detail);
+        return 1;
+    }
+    printf("SKIP: %s (%s)\n", reason, detail);
+    return 0;
+}
+
 static int check_vec(const char * name, const std::vector<float> & got, const std::vector<float> & ref, float tol) {
+    ++g_checks_run;
     float e = max_err(got, ref);
     bool ok = (e <= tol);
     printf("  [%s] %-20s max_err=%.6g (tol=%.6g)\n", ok ? "PASS" : "FAIL", name, e, tol);
+    if (ok) ++g_checks_passed;
     return ok ? 0 : 1;
 }
 
@@ -200,8 +216,8 @@ int main(int argc, char ** argv) {
     void * h = dlopen(lib_name ? lib_name : "libcuda.so.1", RTLD_LAZY);
     if (!h) h = dlopen("libcuda.so", RTLD_LAZY);
     if (!h) {
-        printf("SKIP: libcuda.so.1 not available (%s)\n", dlerror());
-        return 0;
+        const char * err = dlerror();
+        return skip_no_gpu("libcuda.so.1 not available", err ? err : "unknown error");
     }
 
     LOAD(cuInit, "cuInit");
@@ -220,14 +236,13 @@ int main(int argc, char ** argv) {
     LOAD(cuMemcpyDtoH, "cuMemcpyDtoH_v2");
     LOAD(cuLaunchKernel, "cuLaunchKernel");
 
-    if (p_cuInit(0) != 0) {
-        printf("SKIP: cuInit failed (no CUDA device available)\n");
-        return 0;
-    }
+    CK(p_cuInit(0));
     int ndev = 0;
-    if (p_cuDeviceGetCount(&ndev) != 0 || ndev <= 0) {
-        printf("SKIP: no CUDA devices found (ndev=%d)\n", ndev);
-        return 0;
+    CK(p_cuDeviceGetCount(&ndev));
+    if (ndev == 0) return skip_no_gpu("no CUDA devices found", "ndev=0");
+    if (ndev < 0) {
+        fprintf(stderr, "FAIL cuDeviceGetCount returned invalid count %d\n", ndev);
+        return 1;
     }
     CUdevice dev = 0; CK(p_cuDeviceGet(&dev, 0));
     char name[128] = {0}; CK(p_cuDeviceGetName(name, sizeof(name), dev));
@@ -297,6 +312,7 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "FAIL cuModuleLoadDataEx combined PTX (%s + extra + fattn + kquant) -> %d\n", ptx_path, load_result);
         if (jit_error_log[0]) fprintf(stderr, "JIT error log:\n%s\n", jit_error_log.data());
         else fprintf(stderr, "JIT error log: (driver returned no log)\n");
+        fprintf(stderr, "SUMMARY: 0/31 PASS, 1 FAIL\n");
         return 1;
     }
     printf("Loaded combined PTX module %s + extra + fattn + kquant (%zu bytes)\n", ptx_path, ptx.size());
@@ -843,6 +859,11 @@ int main(int argc, char ** argv) {
     CK(p_cuMemFree(da));
     CK(p_cuMemFree(db));
     CK(p_cuMemFree(dout));
-    printf("\nSUMMARY: %d/%d PASS, %d FAIL\n", total - fails, total, fails);
+    const int expected_checks = 31;
+    if (g_checks_run != expected_checks || total != expected_checks) {
+        fprintf(stderr, "FAIL expected %d checks, but ran %d (recorded %d)\n", expected_checks, g_checks_run, total);
+        ++fails;
+    }
+    printf("\nSUMMARY: %d/%d PASS, %d FAIL\n", g_checks_passed, expected_checks, fails);
     return fails ? 1 : 0;
 }
