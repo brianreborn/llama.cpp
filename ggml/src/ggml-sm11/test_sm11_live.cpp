@@ -79,19 +79,21 @@ static int check_vec(const char * name, const std::vector<float> & got, const st
 }
 
 
-static bool load_ptx_module(const char * path, CUmodule * out_mod, long * out_sz) {
-    FILE * f = fopen(path, "rb");
-    if (!f) return false;
-    fseek(f, 0, SEEK_END);
+static bool read_ptx_file(const std::string & path, std::string & out) {
+    FILE * f = fopen(path.c_str(), "rb");
+    if (!f) { fprintf(stderr, "FAIL cannot open PTX file %s\n", path.c_str()); return false; }
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); fprintf(stderr, "FAIL cannot seek PTX file %s\n", path.c_str()); return false; }
     long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (sz <= 0) { fclose(f); return false; }
-    std::vector<char> ptx((size_t)sz + 1, 0);
-    if (fread(ptx.data(), 1, (size_t)sz, f) != (size_t)sz) { fclose(f); return false; }
+    if (sz <= 0 || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        fprintf(stderr, "FAIL empty or unreadable PTX file %s\n", path.c_str());
+        return false;
+    }
+    out.assign((size_t)sz, '\0');
+    bool ok = fread(&out[0], 1, (size_t)sz, f) == (size_t)sz;
     fclose(f);
-    if (p_cuModuleLoadDataEx(out_mod, ptx.data(), 0, nullptr, nullptr) != 0) return false;
-    if (out_sz) *out_sz = sz;
-    return true;
+    if (!ok) fprintf(stderr, "FAIL cannot read PTX file %s\n", path.c_str());
+    return ok;
 }
 
 static void get_scale_min_k4_ref(int j, const uint8_t * q, uint8_t * d, uint8_t * m) {
@@ -259,16 +261,45 @@ int main(int argc, char ** argv) {
     size_t free_b = 0, total_b = 0; CK(p_cuMemGetInfo(&free_b, &total_b));
     printf("CUDA Context ready! VRAM %.1f/%.1f MiB\n", free_b / 1048576.0, total_b / 1048576.0);
 
-    FILE * f = fopen(ptx_path, "rb");
-    if (!f) { fprintf(stderr, "cannot open %s\n", ptx_path); return 1; }
-    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
-    std::vector<char> ptx(sz + 1, 0);
-    if (fread(ptx.data(), 1, sz, f) != (size_t)sz) { fclose(f); return 1; }
-    fclose(f);
+    // The extra, fattn and kquant files are header-less fragments. Mirror the backend:
+    // base + newline + extra + newline + fattn + newline + kquant, loaded as one module.
+    std::string ptx_dir;
+    {
+        std::string p(ptx_path);
+        size_t sl = p.find_last_of("/\\");
+        ptx_dir = sl == std::string::npos ? "." : p.substr(0, sl);
+    }
+    std::string ptx;
+    if (!read_ptx_file(ptx_path, ptx)) return 1;
+    const char * fragments[] = { "kernels_sm11_extra.ptx", "kernels_sm11_fattn.ptx", "kernels_sm11_kquant.ptx" };
+    for (const char * fragment : fragments) {
+        std::string part;
+        if (!read_ptx_file(ptx_dir + "/" + fragment, part)) return 1;
+        ptx += "\n";
+        ptx += part;
+    }
 
+    // CUjit_option values from the CUDA driver API; defined here to avoid requiring CUDA headers.
+    int jit_options[] = {
+        5, // CU_JIT_ERROR_LOG_BUFFER
+        6, // CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES
+    };
+    std::vector<char> jit_error_log(16384, 0);
+    void * jit_values[] = {
+        (void *) jit_error_log.data(),
+        (void *) (uintptr_t) (jit_error_log.size() - 1),
+    };
     CUmodule mod = nullptr;
-    CK(p_cuModuleLoadDataEx(&mod, ptx.data(), 0, nullptr, nullptr));
-    printf("Loaded PTX module %s (%ld bytes)\n", ptx_path, sz);
+    CUresult load_result = p_cuModuleLoadDataEx(&mod, ptx.c_str(), 2, jit_options, jit_values);
+    if (load_result != 0) {
+        fflush(stdout);
+        jit_error_log.back() = '\0';
+        fprintf(stderr, "FAIL cuModuleLoadDataEx combined PTX (%s + extra + fattn + kquant) -> %d\n", ptx_path, load_result);
+        if (jit_error_log[0]) fprintf(stderr, "JIT error log:\n%s\n", jit_error_log.data());
+        else fprintf(stderr, "JIT error log: (driver returned no log)\n");
+        return 1;
+    }
+    printf("Loaded combined PTX module %s + extra + fattn + kquant (%zu bytes)\n", ptx_path, ptx.size());
 
     const unsigned N = 128;
     std::vector<float> a(N), b(N), out(N), ref(N);
@@ -498,23 +529,10 @@ int main(int argc, char ** argv) {
 
     int total = 16;
 
-    // Derive directory of ptx_path (matching SM11-R011) to load extra & kquant PTX modules.
-    std::string ptx_dir = ".";
+    // ---- Extra PTX kernels (kernels_sm11_extra.ptx) ----
     {
-        std::string p(ptx_path);
-        size_t sl = p.find_last_of('/');
-        if (sl != std::string::npos) ptx_dir = p.substr(0, sl);
-    }
-
-    // ---- Extra PTX module (kernels_sm11_extra.ptx) ----
-    CUmodule mod_extra = nullptr;
-    long sz_extra = 0;
-    std::string extra_path = ptx_dir + "/kernels_sm11_extra.ptx";
-    if (load_ptx_module(extra_path.c_str(), &mod_extra, &sz_extra)) {
-        printf("Loaded PTX module %s (%ld bytes)\n", extra_path.c_str(), sz_extra);
-
         // 17. sm11_sub_f32
-        CK(p_cuModuleGetFunction(&fn, mod_extra, "sm11_sub_f32"));
+        CK(p_cuModuleGetFunction(&fn, mod, "sm11_sub_f32"));
         { void * args[] = { &dout, &da, &db, &n, &nb }; CK(p_cuLaunchKernel(fn, 1, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr)); }
         CK(p_cuMemcpyDtoH(out.data(), dout, N * 4));
         for (unsigned i = 0; i < N; ++i) ref[i] = a[i] - b[i];
@@ -522,7 +540,7 @@ int main(int argc, char ** argv) {
         ++total;
 
         // 18. sm11_sigmoid_f32
-        CK(p_cuModuleGetFunction(&fn, mod_extra, "sm11_sigmoid_f32"));
+        CK(p_cuModuleGetFunction(&fn, mod, "sm11_sigmoid_f32"));
         { void * args[] = { &dout, &da, &n }; CK(p_cuLaunchKernel(fn, 1, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr)); }
         CK(p_cuMemcpyDtoH(out.data(), dout, N * 4));
         for (unsigned i = 0; i < N; ++i) ref[i] = 1.0f / (1.0f + std::exp(-a[i]));
@@ -542,7 +560,7 @@ int main(int argc, char ** argv) {
             CK(p_cuMemAlloc(&dsy, sy.size() * 4));
             CK(p_cuMemcpyHtoD(dsx, sx.data(), sx.size() * 4));
             CK(p_cuMemcpyHtoD(dcw, cw.data(), cw.size() * 4));
-            CK(p_cuModuleGetFunction(&fn, mod_extra, "sm11_ssm_conv_f32"));
+            CK(p_cuModuleGetFunction(&fn, mod, "sm11_ssm_conv_f32"));
             unsigned gx = (unsigned)((sy.size() + 255) / 256);
             { void * args[] = { &dsy, &dsx, &dcw, &nc, &ncs, &nr, &nt, &ns }; CK(p_cuLaunchKernel(fn, gx, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr)); }
             CK(p_cuMemcpyDtoH(sy.data(), dsy, sy.size() * 4));
@@ -573,7 +591,7 @@ int main(int argc, char ** argv) {
             CK(p_cuMemAlloc(&dpos, pos.size() * 4));
             CK(p_cuMemcpyHtoD(drx, rx.data(), rx.size() * 4));
             CK(p_cuMemcpyHtoD(dpos, pos.data(), pos.size() * 4));
-            CK(p_cuModuleGetFunction(&fn, mod_extra, "sm11_rope_neox_f32"));
+            CK(p_cuModuleGetFunction(&fn, mod, "sm11_rope_neox_f32"));
             {
                 void * args[] = { &dry, &drx, &dpos, &n_dims, &ne0, &ne1, &ne2,
                                   &freq_base, &freq_scale, &dfreq, &attn_factor, &n_offs };
@@ -620,7 +638,7 @@ int main(int argc, char ** argv) {
 
             const char * bnames[3] = { "sm11_add_bcast_f32", "sm11_mul_bcast_f32", "sm11_sub_bcast_f32" };
             for (int op = 0; op < 3; ++op) {
-                CK(p_cuModuleGetFunction(&fn, mod_extra, bnames[op]));
+                CK(p_cuModuleGetFunction(&fn, mod, bnames[op]));
                 {
                     void * args[] = { &dvy, &dva, &dvb, &ne0, &ne1, &ne2, &ne3, &nb0, &nb1, &nb2, &nb3 };
                     CK(p_cuLaunchKernel(fn, gx, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr));
@@ -652,7 +670,7 @@ int main(int argc, char ** argv) {
             CK(p_cuMemAlloc(&dwq, wq.size()));
             CK(p_cuMemAlloc(&dwo, KQ * 4));
             CK(p_cuMemcpyHtoD(dwq, wq.data(), wq.size()));
-            CK(p_cuModuleGetFunction(&fn, mod_extra, "sm11_dequant_q4_K"));
+            CK(p_cuModuleGetFunction(&fn, mod, "sm11_dequant_q4_K"));
             unsigned nel = KQ;
             { void * args[] = { &dwo, &dwq, &nel }; CK(p_cuLaunchKernel(fn, 1, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr)); }
             CK(p_cuMemcpyDtoH(wout.data(), dwo, KQ * 4));
@@ -666,7 +684,7 @@ int main(int argc, char ** argv) {
             CK(p_cuMemAlloc(&dxq, xq.size() * 4));
             CK(p_cuMemAlloc(&dyq, yq.size() * 4));
             CK(p_cuMemcpyHtoD(dxq, xq.data(), xq.size() * 4));
-            CK(p_cuModuleGetFunction(&fn, mod_extra, "sm11_mul_mat_q4_K"));
+            CK(p_cuModuleGetFunction(&fn, mod, "sm11_mul_mat_q4_K"));
             unsigned kq = KQ, mq = MQ, nq = NQ, ldq = LDQ;
             { void * args[] = { &dyq, &dwq, &dxq, &kq, &mq, &nq, &ldq }; CK(p_cuLaunchKernel(fn, MQ, NQ, 1, 128, 1, 1, 0, nullptr, args, nullptr)); }
             CK(p_cuMemcpyDtoH(yq.data(), dyq, yq.size() * 4));
@@ -680,17 +698,10 @@ int main(int argc, char ** argv) {
             ++total;
             CK(p_cuMemFree(dwq)); CK(p_cuMemFree(dwo)); CK(p_cuMemFree(dxq)); CK(p_cuMemFree(dyq));
         }
-    } else {
-        printf("NOTE: skipped %s (not found or load failed)\n", extra_path.c_str());
     }
 
-    // ---- K-Quant PTX module (kernels_sm11_kquant.ptx) ----
-    CUmodule mod_kq = nullptr;
-    long sz_kq = 0;
-    std::string kq_path = ptx_dir + "/kernels_sm11_kquant.ptx";
-    if (load_ptx_module(kq_path.c_str(), &mod_kq, &sz_kq)) {
-        printf("Loaded PTX module %s (%ld bytes)\n", kq_path.c_str(), sz_kq);
-
+    // ---- K-Quant PTX kernels (kernels_sm11_kquant.ptx) ----
+    {
         // 26. sm11_concat_f32 (a={4,3,1,1}, b={4,2,1,1}, dim=1 => dst={4,5,1,1})
         {
             unsigned ne0 = 4, ne1 = 5, ne2 = 1, ne3 = 1, udim = 1;
@@ -707,7 +718,7 @@ int main(int argc, char ** argv) {
             CK(p_cuMemAlloc(&dcy, cy.size() * 4));
             CK(p_cuMemcpyHtoD(dca, ca.data(), ca.size() * 4));
             CK(p_cuMemcpyHtoD(dcb, cb.data(), cb.size() * 4));
-            CK(p_cuModuleGetFunction(&fn, mod_kq, "sm11_concat_f32"));
+            CK(p_cuModuleGetFunction(&fn, mod, "sm11_concat_f32"));
             {
                 void * args[] = { &dcy, &dca, &dcb, &ne0, &ne1, &ne2, &ne3, &udim,
                                   &a0, &a1, &a2, &a3,
@@ -736,7 +747,7 @@ int main(int argc, char ** argv) {
             CK(p_cuMemAlloc(&dps, ps.size() * 4));
             CK(p_cuMemAlloc(&dpy, py.size() * 4));
             CK(p_cuMemcpyHtoD(dps, ps.data(), ps.size() * 4));
-            CK(p_cuModuleGetFunction(&fn, mod_kq, "sm11_pad_f32"));
+            CK(p_cuModuleGetFunction(&fn, mod, "sm11_pad_f32"));
             {
                 void * args[] = { &dpy, &dps, &ne0, &ne1, &ne2, &ne3,
                                   &ne00, &ne01, &ne02, &ne03,
@@ -773,14 +784,14 @@ int main(int argc, char ** argv) {
                 CK(p_cuMemAlloc(&dwq, wq.size()));
                 CK(p_cuMemcpyHtoD(dwq, wq.data(), wq.size()));
                 unsigned nel = KQ;
-                CK(p_cuModuleGetFunction(&fn, mod_kq, "sm11_dequant_q5_K"));
+                CK(p_cuModuleGetFunction(&fn, mod, "sm11_dequant_q5_K"));
                 { void * args[] = { &dwo, &dwq, &nel }; CK(p_cuLaunchKernel(fn, 1, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr)); }
                 CK(p_cuMemcpyDtoH(wout.data(), dwo, KQ * 4));
                 std::vector<float> wref0(wref.begin(), wref.begin() + KQ);
                 fails += check_vec("sm11_dequant_q5_K", wout, wref0, 1e-4f);
                 ++total;
 
-                CK(p_cuModuleGetFunction(&fn, mod_kq, "sm11_mul_mat_q5_K"));
+                CK(p_cuModuleGetFunction(&fn, mod, "sm11_mul_mat_q5_K"));
                 unsigned kq = KQ, mq = MQ, nq = NQ, ldq = LDQ;
                 { void * args[] = { &dyq, &dwq, &dxq, &kq, &mq, &nq, &ldq }; CK(p_cuLaunchKernel(fn, MQ, NQ, 1, 128, 1, 1, 0, nullptr, args, nullptr)); }
                 CK(p_cuMemcpyDtoH(yq.data(), dyq, yq.size() * 4));
@@ -804,14 +815,14 @@ int main(int argc, char ** argv) {
                 CK(p_cuMemAlloc(&dwq, wq.size()));
                 CK(p_cuMemcpyHtoD(dwq, wq.data(), wq.size()));
                 unsigned nel = KQ;
-                CK(p_cuModuleGetFunction(&fn, mod_kq, "sm11_dequant_q6_K"));
+                CK(p_cuModuleGetFunction(&fn, mod, "sm11_dequant_q6_K"));
                 { void * args[] = { &dwo, &dwq, &nel }; CK(p_cuLaunchKernel(fn, 1, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr)); }
                 CK(p_cuMemcpyDtoH(wout.data(), dwo, KQ * 4));
                 std::vector<float> wref0(wref.begin(), wref.begin() + KQ);
                 fails += check_vec("sm11_dequant_q6_K", wout, wref0, 1e-4f);
                 ++total;
 
-                CK(p_cuModuleGetFunction(&fn, mod_kq, "sm11_mul_mat_q6_K"));
+                CK(p_cuModuleGetFunction(&fn, mod, "sm11_mul_mat_q6_K"));
                 unsigned kq = KQ, mq = MQ, nq = NQ, ldq = LDQ;
                 { void * args[] = { &dyq, &dwq, &dxq, &kq, &mq, &nq, &ldq }; CK(p_cuLaunchKernel(fn, MQ, NQ, 1, 128, 1, 1, 0, nullptr, args, nullptr)); }
                 CK(p_cuMemcpyDtoH(yq.data(), dyq, yq.size() * 4));
@@ -827,8 +838,6 @@ int main(int argc, char ** argv) {
             }
             CK(p_cuMemFree(dxq)); CK(p_cuMemFree(dyq)); CK(p_cuMemFree(dwo));
         }
-    } else {
-        printf("NOTE: skipped %s (not found or load failed)\n", kq_path.c_str());
     }
 
     CK(p_cuMemFree(da));
