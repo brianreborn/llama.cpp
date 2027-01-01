@@ -52,3 +52,9 @@ configure_file(
     "${CMAKE_CURRENT_BINARY_DIR}/kernels_sm11_kquant.ptx"
     COPYONLY
 )
+
+if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
+    add_executable(test_sm11_host test_sm11_host.cpp)
+    target_include_directories(test_sm11_host PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(test_sm11_host PRIVATE ggml-sm11 ggml-base)
+endif()
