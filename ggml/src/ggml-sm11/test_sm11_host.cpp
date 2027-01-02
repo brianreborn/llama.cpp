@@ -387,6 +387,15 @@ static void test_host_ops() {
         ggml_tensor * sig = ggml_sigmoid(ctx, a);
         check_bool("host SIGMOID returns true", sm11_host_fallback(sig, false, false, false, nullptr, nullptr));
         check_vec("host SIGMOID numerical", (const float *) sig->data, ref.data(), 16, 1e-5f);
+
+        ggml_tensor * soft = ggml_softplus(ctx, a);
+        check_bool("supports_op: SOFTPLUS", sm11_supports_op_layout(soft));
+        for (int i = 0; i < 16; ++i) {
+            ad[i] = (i - 8) * 16.0f;
+            ref[i] = (float) std::log1p(std::exp((double) ad[i]));
+        }
+        check_bool("host SOFTPLUS", sm11_host_fallback(soft, false, false, false, nullptr, nullptr));
+        check_vec("host SOFTPLUS numerical", (const float *) soft->data, ref.data(), 16, 1e-5f);
     }
 
     // 5. Strided CONT / CPY (layout/stride math via gather_f32 & scatter_f32)

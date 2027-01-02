@@ -465,7 +465,7 @@ bool sm11_host_fallback(ggml_tensor * node, bool dst_dev, bool s0_dev, bool s1_d
         node->type == GGML_TYPE_F32) {
         const auto uop = ggml_get_unary_op(node);
         if (uop == GGML_UNARY_OP_SILU || uop == GGML_UNARY_OP_GELU || uop == GGML_UNARY_OP_RELU ||
-            uop == GGML_UNARY_OP_SIGMOID || uop == GGML_UNARY_OP_TANH) {
+            uop == GGML_UNARY_OP_SIGMOID || uop == GGML_UNARY_OP_SOFTPLUS || uop == GGML_UNARY_OP_TANH) {
             std::vector<float> x, y;
             if (!tensor_host_f32(node->src[0], x, s0_dev, dtoh)) return false;
             y.resize(x.size());
@@ -475,6 +475,7 @@ bool sm11_host_fallback(ggml_tensor * node, bool dst_dev, bool s0_dev, bool s1_d
                 else if (uop == GGML_UNARY_OP_GELU) {
                     y[i] = 0.5f * v * (1.f + tanhf(0.7978845608028654f * v * (1.f + 0.044715f * v * v)));
                 } else if (uop == GGML_UNARY_OP_RELU) y[i] = v > 0.f ? v : 0.f;
+                else if (uop == GGML_UNARY_OP_SOFTPLUS) y[i] = fmaxf(v, 0.f) + log1pf(expf(-fabsf(v)));
                 else if (uop == GGML_UNARY_OP_TANH) y[i] = tanhf(v);
                 else y[i] = 1.f / (1.f + expf(-v));
             }
