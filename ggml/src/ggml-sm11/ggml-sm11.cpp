@@ -588,7 +588,7 @@ struct sm11_context {
 
     bool fence() {
         if (!ready) return false;
-        if ((sm11_risky_fence_coalesce() || fence_batching()) && !gpu_pending) return true;
+        if (sm11_risky_fence_coalesce() && fence_batching() && !gpu_pending) return true;
         if (!fev) {
             if (cu.cuCtxSynchronize() != CUDA_SUCCESS) return false;
             stage_complete();
@@ -631,19 +631,11 @@ struct sm11_context {
         return true;
     }
 
-    void mark_gpu_busy() {
-        if (sm11_risky_fence_coalesce()) {
-            gpu_pending = true;
-        }
-    }
-
     // cuMemcpyDtoH is synchronous on the default stream, so it drains prior GPU work.
     bool memcpy_dtoh(void * dst, CUdeviceptr src, size_t nbytes) {
         if (nbytes == 0) return true;
         if (!dst || !cu.cuMemcpyDtoH) return false;
-        if (cu.cuMemcpyDtoH(dst, src, nbytes) != CUDA_SUCCESS) return false;
-        stage_complete();
-        return true;
+        return read_device(dst, src, nbytes);
     }
 
     bool launch(CUfunction fn, unsigned gx, unsigned gy, unsigned bx, void ** args) {
@@ -667,9 +659,6 @@ struct sm11_context {
         if (r != CUDA_SUCCESS) {
             fprintf(stderr, "ggml-sm11: cuLaunchKernel failed (%d)\n", r);
             return false;
-        }
-        if (sm11_risky_fence_coalesce()) {
-            gpu_pending = true;
         }
         return true;
     }
@@ -805,7 +794,7 @@ static void sm11_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * t
     }
     CUdeviceptr dst = reinterpret_cast<CUdeviceptr>(tensor->data) + offset;
     if (sctx->cu.cuMemcpyHtoD(dst, data, size) == CUDA_SUCCESS) {
-        sctx->mark_gpu_busy();
+        sctx->mark_gpu_pending();
         sm11_xfer_account(g_sm11_xfer_h2d, size, t0);
     }
 }
@@ -1635,7 +1624,7 @@ static bool sm11_stage_htod(sm11_context * sctx, const void * host, size_t nbyte
     if (!host || nbytes == 0) return true;
     if (!sm11_stage_slot(sctx, nbytes, out)) return false;
     if (sctx->cu.cuMemcpyHtoD(*out, host, nbytes) != CUDA_SUCCESS) return false;
-    sctx->mark_gpu_busy();
+    sctx->mark_gpu_pending();
     return true;
 }
 
