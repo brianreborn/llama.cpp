@@ -342,6 +342,10 @@ struct sm11_context {
 
     ~sm11_context() {
         sm11_hvvram_destroy(pager);
+        if (cu.cuMemFree) {
+            if (stage_pool) cu.cuMemFree(stage_pool);
+            for (const auto & kv : stage_overflow) cu.cuMemFree(kv.first);
+        }
         pager = nullptr;
         if (stage_a && cu.cuMemFree) cu.cuMemFree(stage_a);
         if (stage_b && cu.cuMemFree) cu.cuMemFree(stage_b);
@@ -352,50 +356,286 @@ struct sm11_context {
         if (ctx && cu.cuCtxDestroy) cu.cuCtxDestroy(ctx);
     }
 
+
+    enum sm11_stage_state { STAGE_FREE, STAGE_ACTIVE, STAGE_PENDING };
+    struct sm11_stage_block {
+        size_t offset;
+        size_t size;
+        sm11_stage_state state;
+    };
+    struct sm11_overflow_block {
+        size_t size;
+        sm11_stage_state state;
+    };
+    CUdeviceptr stage_pool = 0;
+    size_t stage_pool_size = 0;
+    bool stage_pool_tried = false;
+    std::vector<sm11_stage_block> stage_blocks;
+    std::unordered_map<CUdeviceptr, sm11_overflow_block> stage_overflow;
+
+    static bool fence_batching() {
+        static const bool on = [] {
+            const char * e = getenv("SM11_FENCE_BATCH");
+            return !(e && e[0] == '0');
+        }();
+        return on;
+    }
+
+    void mark_gpu_pending() { gpu_pending = true; }
+
+    void stage_coalesce() {
+        size_t n = 0;
+        for (size_t i = 0; i < stage_blocks.size(); ++i) {
+            if (n > 0 && stage_blocks[n - 1].state == STAGE_FREE &&
+                stage_blocks[i].state == STAGE_FREE) {
+                stage_blocks[n - 1].size += stage_blocks[i].size;
+            } else {
+                stage_blocks[n++] = stage_blocks[i];
+            }
+        }
+        stage_blocks.resize(n);
+    }
+
+    void stage_complete() {
+        gpu_pending = false;
+        bool changed = false;
+        for (auto & b : stage_blocks) {
+            if (b.state == STAGE_PENDING) {
+                b.state = STAGE_FREE;
+                changed = true;
+            }
+        }
+        if (changed) stage_coalesce();
+        for (auto & kv : stage_overflow) {
+            if (kv.second.state == STAGE_PENDING) kv.second.state = STAGE_FREE;
+        }
+    }
+
+    CUdeviceptr stage_take(size_t size) {
+        for (size_t i = 0; i < stage_blocks.size(); ++i) {
+            if (stage_blocks[i].state != STAGE_FREE || stage_blocks[i].size < size) continue;
+            const size_t off = stage_blocks[i].offset;
+            if (stage_blocks[i].size > size) {
+                sm11_stage_block rest{stage_blocks[i].offset + size, stage_blocks[i].size - size, STAGE_FREE};
+                stage_blocks[i].size = size;
+                stage_blocks.insert(stage_blocks.begin() + i + 1, rest);
+            }
+            stage_blocks[i].state = STAGE_ACTIVE;
+            return stage_pool + off;
+        }
+        return 0;
+    }
+
+    bool stage_pool_has_space(size_t size) {
+        if (!stage_pool || size > stage_pool_size) return false;
+        for (const auto & b : stage_blocks) {
+            if (b.state == STAGE_FREE && b.size >= size) return true;
+        }
+        return false;
+    }
+
+    void stage_trim_idle() {
+        if (!ready) return;
+        bool overflow_free = false;
+        for (const auto & kv : stage_overflow) {
+            if (kv.second.state != STAGE_ACTIVE) overflow_free = true;
+        }
+        if (!stage_pool && !overflow_free) return;
+        if (!fence()) return;
+        for (auto it = stage_overflow.begin(); it != stage_overflow.end();) {
+            if (it->second.state == STAGE_FREE) {
+                cu.cuMemFree(it->first);
+                it = stage_overflow.erase(it);
+            } else ++it;
+        }
+        if (stage_pool && stage_blocks.size() == 1 && stage_blocks[0].state == STAGE_FREE) {
+            cu.cuMemFree(stage_pool);
+            stage_pool = 0;
+            stage_pool_size = 0;
+            stage_blocks.clear();
+            stage_pool_tried = false;
+        }
+    }
+
+    CUresult stage_alloc(CUdeviceptr * out, size_t nbytes) {
+        const size_t align = sm11_dual_align();
+        if (nbytes > SIZE_MAX - align) return 2;
+        const size_t size = sm11_align_up(nbytes ? nbytes : 1, align);
+        static const size_t requested = []() -> size_t {
+            const char * e = getenv("SM11_STAGING_POOL_MIB");
+            if (!e || !*e) return 16u * 1024u * 1024u;
+            char * end = nullptr;
+            unsigned long v = strtoul(e, &end, 10);
+            if (end == e || *end || v > 64) return 16u * 1024u * 1024u;
+            return (size_t) v * 1024u * 1024u;
+        }();
+
+        if (!stage_pool_tried && requested) {
+            stage_pool_tried = true;
+            for (size_t cap = requested; cap >= 1024u * 1024u; cap /= 2) {
+                size_t free_b = 0, total_b = 0;
+                if (cu.cuMemGetInfo(&free_b, &total_b) == CUDA_SUCCESS &&
+                    (free_b < cap || free_b - cap < 8u * 1024u * 1024u)) continue;
+                if (cu.cuMemAlloc(&stage_pool, cap) == CUDA_SUCCESS) {
+                    stage_pool_size = cap;
+                    stage_blocks.push_back({0, cap, STAGE_FREE});
+                    break;
+                }
+                stage_pool = 0;
+            }
+        }
+
+        if (!requested) return cu.cuMemAlloc(out, nbytes);
+
+        CUdeviceptr p = stage_take(size);
+        if (p) { *out = p; return CUDA_SUCCESS; }
+
+        auto take_overflow = [&]() -> bool {
+            CUdeviceptr best = 0;
+            size_t best_size = SIZE_MAX;
+            for (const auto & kv : stage_overflow) {
+                if (kv.second.state == STAGE_FREE && kv.second.size >= size &&
+                    kv.second.size <= size * 2 && kv.second.size < best_size) {
+                    best = kv.first;
+                    best_size = kv.second.size;
+                }
+            }
+            if (!best) return false;
+            stage_overflow[best].state = STAGE_ACTIVE;
+            *out = best;
+            return true;
+        };
+        if (take_overflow()) return CUDA_SUCCESS;
+
+        bool pending = false;
+        if (size <= stage_pool_size) {
+            for (const auto & b : stage_blocks) pending = pending || b.state == STAGE_PENDING;
+        }
+        for (const auto & kv : stage_overflow) pending = pending || kv.second.state == STAGE_PENDING;
+        if (pending && ready) {
+            if (!fence()) return 2;
+            p = stage_take(size);
+            if (p) { *out = p; return CUDA_SUCCESS; }
+            if (take_overflow()) return CUDA_SUCCESS;
+        }
+
+        CUresult r = cu.cuMemAlloc(out, size);
+        if (r != CUDA_SUCCESS && ready) {
+            // Reclaim cached overflow before giving up; the primary pool may still be in use.
+            if (!fence()) return r;
+            for (auto it = stage_overflow.begin(); it != stage_overflow.end();) {
+                if (it->second.state == STAGE_FREE) {
+                    cu.cuMemFree(it->first);
+                    it = stage_overflow.erase(it);
+                } else ++it;
+            }
+            r = cu.cuMemAlloc(out, size);
+        }
+        if (r == CUDA_SUCCESS) stage_overflow[*out] = {size, STAGE_ACTIVE};
+        return r;
+    }
+
+    CUresult stage_free(CUdeviceptr p) {
+        if (!p) return CUDA_SUCCESS;
+        if (stage_pool && p >= stage_pool && p < stage_pool + stage_pool_size) {
+            const size_t off = (size_t) (p - stage_pool);
+            auto it = std::lower_bound(stage_blocks.begin(), stage_blocks.end(), off,
+                [](const sm11_stage_block & b, size_t o) { return b.offset < o; });
+            if (it != stage_blocks.end() && it->offset == off && it->state == STAGE_ACTIVE) {
+                if (gpu_pending || !ready) {
+                    it->state = STAGE_PENDING;
+                } else {
+                    it->state = STAGE_FREE;
+                    stage_coalesce();
+                }
+                return CUDA_SUCCESS;
+            }
+            return CUDA_SUCCESS;
+        }
+        auto it = stage_overflow.find(p);
+        if (it == stage_overflow.end()) return cu.cuMemFree(p);
+        if (gpu_pending || !ready) {
+            it->second.state = STAGE_PENDING;
+        } else {
+            it->second.state = STAGE_FREE;
+        }
+        size_t cached = 0;
+        for (const auto & kv : stage_overflow) {
+            if (kv.second.state != STAGE_ACTIVE) cached += kv.second.size;
+        }
+        if (cached > 16u * 1024u * 1024u && ready && fence()) {
+            for (auto jt = stage_overflow.begin(); jt != stage_overflow.end();) {
+                if (jt->second.state == STAGE_FREE) {
+                    cu.cuMemFree(jt->first);
+                    jt = stage_overflow.erase(jt);
+                } else ++jt;
+            }
+        }
+        return CUDA_SUCCESS;
+    }
+
+    bool read_device(void * dst, CUdeviceptr src, size_t nbytes) {
+        if (!ready) return false;
+        if (nbytes == 0) return fence();
+        if (!fence_batching()) {
+            return fence() && cu.cuMemcpyDtoH(dst, src, nbytes) == CUDA_SUCCESS;
+        }
+        // A synchronous default-stream read completes before returning to the host.
+        if (cu.cuMemcpyDtoH(dst, src, nbytes) != CUDA_SUCCESS) return false;
+        stage_complete();
+        return true;
+    }
+
     bool fence() {
         if (!ready) return false;
-        if (sm11_risky_fence_coalesce() && !gpu_pending) return true;
+        if (sm11_risky_fence_coalesce() && fence_batching() && !gpu_pending) return true;
         if (!fev) {
-            const bool ok = cu.cuCtxSynchronize() == CUDA_SUCCESS;
-            if (ok) gpu_pending = false;
-            return ok;
+            if (cu.cuCtxSynchronize() != CUDA_SUCCESS) return false;
+            stage_complete();
+            return true;
         }
         if (cu.cuEventRecord(fev, nullptr) != CUDA_SUCCESS) {
             ready = false;
             return false;
         }
-        double deadline = sm11_time_ms() + SM11_FENCE_TIMEOUT_MS;
-        CUresult r;
-        while ((r = cu.cuEventQuery(fev)) == CUDA_ERROR_NOT_READY) {
-            if (sm11_time_ms() >= deadline) {
-                fprintf(stderr, "ggml-sm11: event fence timed out after %.0f ms; disabling GPU path\n",
-                        SM11_FENCE_TIMEOUT_MS);
-                ready = false;
-                return false;
-            }
-            sched_yield();
+        CUresult r = cu.cuEventQuery(fev);
+        if (r == CUDA_ERROR_NOT_READY) {
+            const double deadline = sm11_time_ms() + SM11_FENCE_TIMEOUT_MS;
+            unsigned polls = 0;
+            do {
+                if (sm11_time_ms() >= deadline) {
+                    fprintf(stderr, "ggml-sm11: event fence timed out after %.0f ms; disabling GPU path\n",
+                            SM11_FENCE_TIMEOUT_MS);
+                    ready = false;
+                    return false;
+                }
+                if (!fence_batching()) {
+                    sched_yield();
+                } else if (polls < 8) {
+#if defined(__i386__) || defined(__x86_64__)
+                    __builtin_ia32_pause();
+#endif
+                } else {
+                    const long delay = polls < 12 ? 10000L : polls < 20 ? 25000L : 50000L;
+                    struct timespec ts { 0, delay };
+                    nanosleep(&ts, nullptr);
+                }
+                ++polls;
+            } while ((r = cu.cuEventQuery(fev)) == CUDA_ERROR_NOT_READY);
         }
         if (r != CUDA_SUCCESS) {
             ready = false;
             return false;
         }
-        gpu_pending = false;
+        stage_complete();
         return true;
-    }
-
-    void mark_gpu_busy() {
-        if (sm11_risky_fence_coalesce()) {
-            gpu_pending = true;
-        }
     }
 
     // cuMemcpyDtoH is synchronous on the default stream, so it drains prior GPU work.
     bool memcpy_dtoh(void * dst, CUdeviceptr src, size_t nbytes) {
         if (nbytes == 0) return true;
         if (!dst || !cu.cuMemcpyDtoH) return false;
-        if (cu.cuMemcpyDtoH(dst, src, nbytes) != CUDA_SUCCESS) return false;
-        gpu_pending = false;
-        return true;
+        return read_device(dst, src, nbytes);
     }
 
     bool launch(CUfunction fn, unsigned gx, unsigned gy, unsigned bx, void ** args) {
@@ -414,13 +654,11 @@ struct sm11_context {
         // G84 blocks hold at most 512 threads; kernels grid-stride over the block.
         if (bx == 0) bx = 1;
         if (bx > 512u) bx = 512u;
+        mark_gpu_pending();
         CUresult r = cu.cuLaunchKernel(fn, gx, gy, gz, bx, 1, 1, 0, nullptr, args, nullptr);
         if (r != CUDA_SUCCESS) {
             fprintf(stderr, "ggml-sm11: cuLaunchKernel failed (%d)\n", r);
             return false;
-        }
-        if (sm11_risky_fence_coalesce()) {
-            gpu_pending = true;
         }
         return true;
     }
@@ -537,6 +775,7 @@ static void sm11_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor 
         return;
     }
     CUdeviceptr dst = reinterpret_cast<CUdeviceptr>(tensor->data) + offset;
+    sctx->mark_gpu_pending();
     sctx->cu.cuMemsetD8(dst, value, size);
 }
 
@@ -555,7 +794,7 @@ static void sm11_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * t
     }
     CUdeviceptr dst = reinterpret_cast<CUdeviceptr>(tensor->data) + offset;
     if (sctx->cu.cuMemcpyHtoD(dst, data, size) == CUDA_SUCCESS) {
-        sctx->mark_gpu_busy();
+        sctx->mark_gpu_pending();
         sm11_xfer_account(g_sm11_xfer_h2d, size, t0);
     }
 }
@@ -644,7 +883,8 @@ static bool sm11_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tens
         }
         CUdeviceptr s = reinterpret_cast<CUdeviceptr>(src->data);
         CUdeviceptr d = reinterpret_cast<CUdeviceptr>(dst->data);
-        bool ok = sctx->cu.cuMemcpyDtoD(d, s, nbytes) == CUDA_SUCCESS;
+        sctx->mark_gpu_pending();
+        const bool ok = sctx->cu.cuMemcpyDtoD(d, s, nbytes) == CUDA_SUCCESS;
         if (ok) sm11_xfer_account(g_sm11_xfer_d2d, nbytes, t0);
         return ok;
     }
@@ -676,6 +916,7 @@ static void sm11_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
         return;
     }
     if (!bctx->ptr) return;
+    sctx->mark_gpu_pending();
     sctx->cu.cuMemsetD8(bctx->ptr, value, bctx->size);
 }
 
@@ -875,7 +1116,10 @@ static ggml_backend_buffer_t sm11_alloc_host_backed(ggml_backend_buffer_type_t b
 
 static ggml_backend_buffer_t sm11_alloc_device(ggml_backend_buffer_type_t buft, sm11_context * sctx, size_t size) {
     CUdeviceptr ptr = 0;
-    if (size != 0 && sctx->cu.cuMemAlloc(&ptr, size) != CUDA_SUCCESS) return nullptr;
+    if (size != 0 && sctx->cu.cuMemAlloc(&ptr, size) != CUDA_SUCCESS) {
+        sctx->stage_trim_idle();
+        if (sctx->cu.cuMemAlloc(&ptr, size) != CUDA_SUCCESS) return nullptr;
+    }
     auto * bctx = new sm11_buffer_ctx{sctx, ptr, nullptr, size, false, nullptr, 0, 0, nullptr, nullptr};
     return ggml_backend_buffer_init(buft, g_sm11_buffer_i, bctx, size);
 }
@@ -1380,7 +1624,7 @@ static bool sm11_stage_htod(sm11_context * sctx, const void * host, size_t nbyte
     if (!host || nbytes == 0) return true;
     if (!sm11_stage_slot(sctx, nbytes, out)) return false;
     if (sctx->cu.cuMemcpyHtoD(*out, host, nbytes) != CUDA_SUCCESS) return false;
-    sctx->mark_gpu_busy();
+    sctx->mark_gpu_pending();
     return true;
 }
 
@@ -1685,23 +1929,19 @@ static bool sm11_upload_tensor(sm11_context * sctx, const ggml_tensor * t,
     if (leaf_weight) {
         const double t0 = sm11_profile_on() ? sm11_time_ms() : 0;
         size_t nb = sm11_dual_align_up(nbytes);
-        size_t free_b = 0, total_b = 0;
-        if (sctx->cu.cuMemGetInfo(&free_b, &total_b) == CUDA_SUCCESS && nb > free_b) {
-            fprintf(stderr, "ggml-sm11: weight upload failed %s nbytes=%zu free=%zu\n",
-                    t->name, nbytes, free_b);
-            return false;
-        }
         CUdeviceptr dev = 0;
-        if (sctx->cu.cuMemAlloc(&dev, nb) != CUDA_SUCCESS) {
+        if (sctx->stage_alloc(&dev, nb) != CUDA_SUCCESS) {
             fprintf(stderr, "ggml-sm11: weight upload alloc failed %s nbytes=%zu\n", t->name, nbytes);
             return false;
         }
         *owned = true;
         if (sctx->cu.cuMemcpyHtoD(dev, t->data, nbytes) != CUDA_SUCCESS) {
             fprintf(stderr, "ggml-sm11: weight upload htod failed %s nbytes=%zu\n", t->name, nbytes);
+            sctx->stage_free(dev);
+            *owned = false;
             return false;
         }
-        sctx->mark_gpu_busy();
+        sctx->mark_gpu_pending();
         sm11_xfer_account(g_sm11_stage_h2d, nbytes, t0);
         *out = dev;
         return true;
@@ -1714,22 +1954,18 @@ static bool sm11_upload_tensor(sm11_context * sctx, const ggml_tensor * t,
     }
     size_t nb = sm11_dual_align_up(nbytes);
     // Staging a touched span only needs that span to fit; the mapping reserve is for buffer placement.
-    size_t free_b = 0, total_b = 0;
-    if (sctx->cu.cuMemGetInfo(&free_b, &total_b) == CUDA_SUCCESS && nb > free_b) {
-        fprintf(stderr, "ggml-sm11: upload failed %s nbytes=%zu free=%zu\n",
-                t->name, nbytes, free_b);
-        return false;
-    }
-    if (sctx->cu.cuMemAlloc(out, nb) != CUDA_SUCCESS) {
+    if (sctx->stage_alloc(out, nb) != CUDA_SUCCESS) {
         fprintf(stderr, "ggml-sm11: upload alloc failed %s nbytes=%zu\n", t->name, nbytes);
         return false;
     }
     *owned = true;
     if (sctx->cu.cuMemcpyHtoD(*out, t->data, nbytes) != CUDA_SUCCESS) {
         fprintf(stderr, "ggml-sm11: upload htod failed %s nbytes=%zu\n", t->name, nbytes);
+        sctx->stage_free(*out);
+        *owned = false;
         return false;
     }
-    sctx->mark_gpu_busy();
+    sctx->mark_gpu_pending();
     sm11_xfer_account(g_sm11_stage_h2d, nbytes, t0);
     return true;
 }
@@ -1759,7 +1995,7 @@ static bool sm11_get_rows_serial_legacy(sm11_context * sctx, CUdeviceptr dst, gg
     CUdeviceptr ddev = dst;
     bool d_owned = false;
     if (sm11_tensor_on_host(node)) {
-        if (sctx->cu.cuMemAlloc(&ddev, sm11_dual_align_up(ggml_nbytes(node))) != CUDA_SUCCESS) return false;
+        if (sctx->stage_alloc(&ddev, sm11_dual_align_up(ggml_nbytes(node))) != CUDA_SUCCESS) return false;
         d_owned = true;
     }
     const bool leaf_weight = sm11_tensor_on_host(wt) && sm11_tensor_immutable_weight(wt);
@@ -1792,7 +2028,7 @@ static bool sm11_get_rows_serial_legacy(sm11_context * sctx, CUdeviceptr dst, gg
                 qrow = arena;
             } else {
                 size_t nb = sm11_dual_align_up(row_w);
-                if (sctx->cu.cuMemAlloc(&qrow, nb) != CUDA_SUCCESS) {
+                if (sctx->stage_alloc(&qrow, nb) != CUDA_SUCCESS) {
                     ok = false;
                     break;
                 }
@@ -1807,6 +2043,7 @@ static bool sm11_get_rows_serial_legacy(sm11_context * sctx, CUdeviceptr dst, gg
         }
         CUdeviceptr drow = ddev + (CUdeviceptr) ((size_t) r * row_f);
         if (wt->type == GGML_TYPE_F32) {
+            sctx->mark_gpu_pending();
             ok = sctx->cu.cuMemcpyDtoD(drow, qrow, row_f) == CUDA_SUCCESS;
         } else {
             unsigned nel = ncols;
@@ -1815,12 +2052,12 @@ static bool sm11_get_rows_serial_legacy(sm11_context * sctx, CUdeviceptr dst, gg
             unsigned gx = (nel + 255) / 256;
             ok = sctx->launch(sm11_kquant_dequant(sctx, wt->type), gx, 1, 256, dargs);
         }
-        if (q_owned) sctx->cu.cuMemFree(qrow);
+        if (q_owned) sctx->stage_free(qrow);
     }
     if (ok && d_owned) {
-        ok = sctx->memcpy_dtoh(node->data, ddev, ggml_nbytes(node));
+        ok = sctx->read_device(node->data, ddev, ggml_nbytes(node));
     }
-    if (d_owned) sctx->cu.cuMemFree(ddev);
+    if (d_owned) sctx->stage_free(ddev);
     return ok;
 }
 
@@ -2331,8 +2568,8 @@ static bool sm11_dispatch_node(sm11_context * sctx, ggml_tensor * node) {
     if (ok && node->data && sm11_tensor_on_host(node)) {
         const size_t span = ggml_nbytes(node);
         const double t0 = sm11_profile_on() ? sm11_time_ms() : 0;
-        ok = sm11_stage_dst(sctx, span, &tmp_dst);
-        owned_dst = false; // pooled; do not cuMemFree
+        ok = sctx->stage_alloc(&tmp_dst, sm11_dual_align_up(span)) == CUDA_SUCCESS;
+        owned_dst = ok;
         if (ok) {
             ok = sctx->cu.cuMemcpyHtoD(tmp_dst, saved_dst, span) == CUDA_SUCCESS;
         }
@@ -2342,16 +2579,17 @@ static bool sm11_dispatch_node(sm11_context * sctx, ggml_tensor * node) {
         }
     }
     if (ok) ok = sm11_dispatch_dev(sctx, node);
-    if (ok && tmp_dst && sm11_tensor_on_host(node)) {
+    if (ok && owned_dst) {
         const double t0 = sm11_profile_on() ? sm11_time_ms() : 0;
-        ok = sctx->memcpy_dtoh(saved_dst, tmp_dst, ggml_nbytes(node));
-        if (ok) sm11_xfer_account(g_sm11_stage_d2h, ggml_nbytes(node), t0);
+        const size_t nbytes = ggml_nbytes(node);
+        ok = sctx->read_device(saved_dst, tmp_dst, nbytes);
+        if (ok) sm11_xfer_account(g_sm11_stage_d2h, nbytes, t0);
     }
     node->data = saved_dst;
-    if (owned_dst) sctx->cu.cuMemFree(tmp_dst);
+    if (owned_dst) sctx->stage_free(tmp_dst);
     for (int i = 0; i < GGML_MAX_SRC; ++i) {
         if (node->src[i]) node->src[i]->data = saved_src[i];
-        if (owned_src[i]) sctx->cu.cuMemFree(tmp_src[i]);
+        if (owned_src[i]) sctx->stage_free(tmp_src[i]);
     }
     return ok;
 }
@@ -2737,20 +2975,24 @@ static bool sm11_dispatch_dev(sm11_context * sctx, ggml_tensor * node) {
             if (node->type == GGML_TYPE_F32) {
                 const size_t nbytes = n * sizeof(float);
                 if (c == 0.0f) {
+                    sctx->mark_gpu_pending();
                     return sctx->cu.cuMemsetD8(dst, 0, nbytes) == CUDA_SUCCESS;
                 }
                 if (!sctx->cu.cuMemsetD32) return false;
                 unsigned int pat = 0;
                 memcpy(&pat, &c, sizeof(pat));
+                sctx->mark_gpu_pending();
                 return sctx->cu.cuMemsetD32(dst, pat, (unsigned int) n) == CUDA_SUCCESS;
             }
             if (node->type == GGML_TYPE_F16) {
                 const ggml_fp16_t h = ggml_fp32_to_fp16(c);
                 const size_t nbytes = n * sizeof(ggml_fp16_t);
                 if (h == 0) {
+                    sctx->mark_gpu_pending();
                     return sctx->cu.cuMemsetD8(dst, 0, nbytes) == CUDA_SUCCESS;
                 }
                 if (!sctx->cu.cuMemsetD16) return false;
+                sctx->mark_gpu_pending();
                 return sctx->cu.cuMemsetD16(dst, (unsigned short) h, nbytes / sizeof(unsigned short))
                        == CUDA_SUCCESS;
             }
@@ -2890,14 +3132,14 @@ static bool sm11_dispatch_dev(sm11_context * sctx, ggml_tensor * node) {
             bool c_owned  = false;
             if (!sm11_upload_tensor(sctx, node->src[0], &sx, &sx_owned)) return false;
             if (!sm11_upload_tensor(sctx, node->src[1], &c, &c_owned)) {
-                if (sx_owned) sctx->cu.cuMemFree(sx);
+                if (sx_owned) sctx->stage_free(sx);
                 return false;
             }
             CUdeviceptr ddev = dst;
             if (dst_host) {
                 if (!sm11_stage_dst(sctx, ggml_nbytes(node), &ddev)) {
-                    if (sx_owned) sctx->cu.cuMemFree(sx);
-                    if (c_owned) sctx->cu.cuMemFree(c);
+                    if (sx_owned) sctx->stage_free(sx);
+                    if (c_owned) sctx->stage_free(c);
                     return false;
                 }
             }
@@ -2916,8 +3158,8 @@ static bool sm11_dispatch_dev(sm11_context * sctx, ggml_tensor * node) {
                 ok = sctx->memcpy_dtoh(saved_dst, ddev, nb);
                 if (ok) sm11_xfer_account(g_sm11_stage_d2h, nb, t0);
             }
-            if (sx_owned) sctx->cu.cuMemFree(sx);
-            if (c_owned) sctx->cu.cuMemFree(c);
+            if (sx_owned) sctx->stage_free(sx);
+            if (c_owned) sctx->stage_free(c);
             return ok;
         }
         case GGML_OP_GET_ROWS: {
@@ -2960,7 +3202,7 @@ static bool sm11_dispatch_dev(sm11_context * sctx, ggml_tensor * node) {
                 CUdeviceptr src = reinterpret_cast<CUdeviceptr>(wt->data);
                 void * args[] = { &dst, &src, &idx, &ncols, &nrows };
                 bool ok = sctx->launch(sctx->k.get_rows_f32, nrows, 1, 128, args);
-                if (idx_owned) sctx->cu.cuMemFree(idx);
+                if (idx_owned) sctx->stage_free(idx);
                 return ok;
             }
             const size_t row_w = ggml_row_size(wt->type, wt->ne[0]);
@@ -2999,11 +3241,7 @@ static bool sm11_dispatch_dev(sm11_context * sctx, ggml_tensor * node) {
                 return true;
             }
             CUdeviceptr ddev = dst;
-            bool d_staged = false;
-            if (dst_host) {
-                if (!sm11_stage_dst(sctx, ggml_nbytes(node), &ddev)) return false;
-                d_staged = true;
-            }
+            bool d_owned = false;
             const bool leaf_weight = wt_host && sm11_tensor_immutable_weight(wt);
             std::vector<CUdeviceptr> qrows(nrows, 0);
             std::vector<uint8_t> qpack;
@@ -3042,11 +3280,18 @@ static bool sm11_dispatch_dev(sm11_context * sctx, ggml_tensor * node) {
                 }
             }
             bool ok = true;
+            if (dst_host) {
+                if (sctx->stage_alloc(&ddev, sm11_dual_align_up(ggml_nbytes(node))) != CUDA_SUCCESS) return false;
+                d_owned = true;
+            }
+            CUdeviceptr qbase = 0;
+            bool q_owned = false;
             if (!qpack.empty()) {
-                CUdeviceptr qbase = 0;
-                ok = sm11_stage_htod(sctx, qpack.data(), qpack.size(), &qbase);
+                const double t0 = sm11_profile_on() ? sm11_time_ms() : 0;
+                ok = sctx->stage_alloc(&qbase, sm11_dual_align_up(qpack.size())) == CUDA_SUCCESS;
+                q_owned = ok;
+                if (ok) ok = sctx->cu.cuMemcpyHtoD(qbase, qpack.data(), qpack.size()) == CUDA_SUCCESS;
                 if (ok) {
-                    const double t0 = sm11_profile_on() ? sm11_time_ms() : 0;
                     sm11_xfer_account(g_sm11_stage_h2d, qpack.size(), t0);
                     for (const pack_ref & pr : packed) {
                         qrows[pr.r] = qbase + (CUdeviceptr) pr.off;
@@ -3061,6 +3306,7 @@ static bool sm11_dispatch_dev(sm11_context * sctx, ggml_tensor * node) {
                 }
                 CUdeviceptr drow = ddev + (CUdeviceptr) ((size_t) r * row_f);
                 if (wt->type == GGML_TYPE_F32) {
+                    sctx->mark_gpu_pending();
                     ok = sctx->cu.cuMemcpyDtoD(drow, qrow, row_f) == CUDA_SUCCESS;
                 } else {
                     unsigned nel = ncols;
@@ -3074,9 +3320,14 @@ static bool sm11_dispatch_dev(sm11_context * sctx, ggml_tensor * node) {
                     }
                 }
             }
-            if (ok && d_staged) {
-                ok = sctx->memcpy_dtoh(node->data, ddev, ggml_nbytes(node));
+            if (ok && d_owned) {
+                const double t0 = sm11_profile_on() ? sm11_time_ms() : 0;
+                const size_t nbytes = ggml_nbytes(node);
+                ok = sctx->read_device(node->data, ddev, nbytes);
+                if (ok) sm11_xfer_account(g_sm11_stage_d2h, nbytes, t0);
             }
+            if (q_owned) sctx->stage_free(qbase);
+            if (d_owned) sctx->stage_free(ddev);
             return ok;
         }
         case GGML_OP_ROPE: {
@@ -3125,7 +3376,7 @@ static bool sm11_dispatch_dev(sm11_context * sctx, ggml_tensor * node) {
                 args[1] = &src_i;
                 ok = sctx->launch(fn, ne1, ne2, bx, args);
             }
-            if (freq_owned) sctx->cu.cuMemFree(freq);
+            if (freq_owned) sctx->stage_free(freq);
             return ok;
         }
         case GGML_OP_MUL_MAT: {
@@ -3183,8 +3434,12 @@ static bool sm11_dispatch_dev(sm11_context * sctx, ggml_tensor * node) {
             bool x_owned = false;
             size_t xbytes = ggml_nbytes(xt);
             if (x_host) {
-                // Pooled staging: do not cuMemAlloc a fresh activation buffer per MUL_MAT.
-                if (!sm11_stage_htod(sctx, xt->data, xbytes, &xdev)) return false;
+                if (sctx->stage_alloc(&xdev, sm11_dual_align_up(xbytes)) != CUDA_SUCCESS) return false;
+                x_owned = true;
+                if (sctx->cu.cuMemcpyHtoD(xdev, xt->data, xbytes) != CUDA_SUCCESS) {
+                    sctx->stage_free(xdev);
+                    return false;
+                }
             } else {
                 xdev = reinterpret_cast<CUdeviceptr>(xt->data);
             }
@@ -3193,7 +3448,11 @@ static bool sm11_dispatch_dev(sm11_context * sctx, ggml_tensor * node) {
             bool d_owned = false;
             size_t dbytes = ggml_nbytes(node);
             if (d_host) {
-                if (!sm11_stage_dst(sctx, dbytes, &ddev)) return false;
+                if (sctx->stage_alloc(&ddev, sm11_dual_align_up(dbytes)) != CUDA_SUCCESS) {
+                    if (x_owned) sctx->stage_free(xdev);
+                    return false;
+                }
+                d_owned = true;
             }
 
             const size_t row_w = ggml_row_size(wt->type, wt->ne[0]);
@@ -3235,13 +3494,13 @@ static bool sm11_dispatch_dev(sm11_context * sctx, ggml_tensor * node) {
                         }
                         wtile = arena;
                     } else {
-                        if (sctx->cu.cuMemAlloc(&wtile, sm11_dual_align_up((size_t) nr * row_w)) != CUDA_SUCCESS) {
+                        if (sctx->stage_alloc(&wtile, sm11_dual_align_up((size_t) nr * row_w)) != CUDA_SUCCESS) {
                             ok = false;
                             break;
                         }
                         w_owned = true;
                         if (sctx->cu.cuMemcpyHtoD(wtile, host_tile, (size_t) nr * row_w) != CUDA_SUCCESS) {
-                            sctx->cu.cuMemFree(wtile);
+                            sctx->stage_free(wtile);
                             ok = false;
                             break;
                         }
@@ -3269,14 +3528,14 @@ static bool sm11_dispatch_dev(sm11_context * sctx, ggml_tensor * node) {
                     if (!sctx->launch(fn, nr, n, 128, args)) ok = false;
                 }
                 mt.lap(&sm11_mm_bucket::kernel_ms);
-                if (w_owned) sctx->cu.cuMemFree(wtile);
+                if (w_owned) sctx->stage_free(wtile);
                 mt.lap(&sm11_mm_bucket::out_ms);
             }
             if (ok && d_host) {
                 ok = sctx->memcpy_dtoh(node->data, ddev, dbytes);
             }
-            (void) d_owned;
-            (void) x_owned;
+            if (d_owned) sctx->stage_free(ddev);
+            if (x_owned) sctx->stage_free(xdev);
             if (ok) sm11_stream_ahead_after(sctx, wt);
             mt.lap(&sm11_mm_bucket::out_ms);
             return ok;
@@ -3292,18 +3551,18 @@ static bool sm11_dispatch_dev(sm11_context * sctx, ggml_tensor * node) {
                 !sm11_upload_tensor(sctx, k, &kd, &k_own) ||
                 !sm11_upload_tensor(sctx, v, &vd, &v_own) ||
                 !sm11_upload_tensor(sctx, mask, &md, &m_own)) {
-                if (q_own) sctx->cu.cuMemFree(qd);
-                if (k_own) sctx->cu.cuMemFree(kd);
-                if (v_own) sctx->cu.cuMemFree(vd);
-                if (m_own) sctx->cu.cuMemFree(md);
+                if (q_own) sctx->stage_free(qd);
+                if (k_own) sctx->stage_free(kd);
+                if (v_own) sctx->stage_free(vd);
+                if (m_own) sctx->stage_free(md);
                 return false;
             }
             if (sm11_tensor_on_host(node)) {
-                if (sctx->cu.cuMemAlloc(&dst, sm11_dual_align_up(ggml_nbytes(node))) != CUDA_SUCCESS) {
-                    if (q_own) sctx->cu.cuMemFree(qd);
-                    if (k_own) sctx->cu.cuMemFree(kd);
-                    if (v_own) sctx->cu.cuMemFree(vd);
-                    if (m_own) sctx->cu.cuMemFree(md);
+                if (sctx->stage_alloc(&dst, sm11_dual_align_up(ggml_nbytes(node))) != CUDA_SUCCESS) {
+                    if (q_own) sctx->stage_free(qd);
+                    if (k_own) sctx->stage_free(kd);
+                    if (v_own) sctx->stage_free(vd);
+                    if (m_own) sctx->stage_free(md);
                     return false;
                 }
                 d_own = true;
@@ -3312,11 +3571,11 @@ static bool sm11_dispatch_dev(sm11_context * sctx, ggml_tensor * node) {
                 if (ok && d_own) {
                     ok = sctx->memcpy_dtoh(node->data, dst, ggml_nbytes(node));
                 }
-                if (d_own) sctx->cu.cuMemFree(dst);
-                if (q_own) sctx->cu.cuMemFree(qd);
-                if (k_own) sctx->cu.cuMemFree(kd);
-                if (v_own) sctx->cu.cuMemFree(vd);
-                if (m_own) sctx->cu.cuMemFree(md);
+                if (d_own) sctx->stage_free(dst);
+                if (q_own) sctx->stage_free(qd);
+                if (k_own) sctx->stage_free(kd);
+                if (v_own) sctx->stage_free(vd);
+                if (m_own) sctx->stage_free(md);
                 return ok;
             };
             unsigned DK = (unsigned) q->ne[0];
@@ -3371,6 +3630,7 @@ static bool sm11_dispatch_dev(sm11_context * sctx, ggml_tensor * node) {
                         float m0 = -1e30f, l0 = 0.f;
                         sctx->cu.cuMemcpyHtoD(mdev, &m0, sizeof(float));
                         sctx->cu.cuMemcpyHtoD(ldev, &l0, sizeof(float));
+                        sctx->mark_gpu_pending();
                         sctx->cu.cuMemsetD8(acc, 0, DV * sizeof(float));
                         for (unsigned ik = 0; ik < nk; ++ik) {
                             CUdeviceptr ksrc = kd + ik * knb1 + kvh * knb2 + ib * knb3;
@@ -3380,6 +3640,7 @@ static bool sm11_dispatch_dev(sm11_context * sctx, ggml_tensor * node) {
                                 void * cargs[] = { &krow, &ksrc, &nDK };
                                 if (!sctx->launch(sctx->k.f16_to_f32, (DK + 255) / 256, 1, 256, cargs)) return flash_cleanup(false);
                             } else {
+                                sctx->mark_gpu_pending();
                                 sctx->cu.cuMemcpyDtoD(krow, ksrc, DK * sizeof(float));
                             }
                             if (v_f16) {
@@ -3387,6 +3648,7 @@ static bool sm11_dispatch_dev(sm11_context * sctx, ggml_tensor * node) {
                                 void * cargs[] = { &vrow, &vsrc, &nDV };
                                 if (!sctx->launch(sctx->k.f16_to_f32, (DV + 255) / 256, 1, 256, cargs)) return flash_cleanup(false);
                             } else {
+                                sctx->mark_gpu_pending();
                                 sctx->cu.cuMemcpyDtoD(vrow, vsrc, DV * sizeof(float));
                             }
                             unsigned t0 = 0, tile = 1, nkk = 1;
@@ -3407,6 +3669,7 @@ static bool sm11_dispatch_dev(sm11_context * sctx, ggml_tensor * node) {
                         void * zargs[] = { &acc, &ldev, &DV };
                         if (!sctx->launch(sctx->k.flash_scale_from_l_f32, 1, 1, 128, zargs)) return flash_cleanup(false);
                         CUdeviceptr drow = dst + ih * dnb1 + iq * dnb2 + ib * dnb3;
+                        sctx->mark_gpu_pending();
                         sctx->cu.cuMemcpyDtoD(drow, acc, DV * sizeof(float));
                     }
                 }

@@ -473,12 +473,10 @@ static void test_loops(testing & t) {
         "True3False2False1"
     );
 
-    // string elements are bytes, not codepoints: 'é' is 2 bytes in UTF-8,
-    // while python iterates codepoints -- the divergence is expected here
-    test_template(t, "for over multibyte string iterates bytes",
-        "{% for c in 'é' %}{{ loop.length }}{% endfor %}",
-        json::object(),
-        g_python_mode ? "1" : "22"
+    test_template(t, "for over multibyte string iterates characters",
+        "{% for c in s %}{{ c }}{{ loop.index }}/{{ loop.length }} {% endfor %}",
+        {{"s", "aé中😀"}},
+        "a1/4 é2/4 中3/4 😀4/4 "
     );
 
     test_template(t, "for over string: nested loops",
@@ -820,6 +818,30 @@ static void test_expressions(testing & t) {
         "{% set s = a + 'bc' %}{{ s[-1] }}{{ s[-3] }}",
         {{"a", "a"}},
         "ca"
+    );
+
+    test_template(t, "string index on multibyte string",
+        "{{ s[1] }}{{ s[2] }}{{ s[-1] }}{{ s[-4] }}{{ s[4] is undefined }}{{ s[-5] is undefined }}",
+        {{"s", "aé中😀"}},
+        "é中😀aTrueTrue"
+    );
+
+    test_template(t, "string index across parts of a multibyte string",
+        "{% set s = a + '中b' %}{{ s[0] }}|{{ s[1] }}|{{ s[2] }}|{{ s[:2] }}|{{ s|length }}",
+        {{"a", "é"}},
+        "é|中|b|é中|3"
+    );
+
+    test_template(t, "string slice on multibyte string",
+        "{{ s[:2] }}|{{ s[1:3] }}|{{ s[-2:] }}|{{ s[::-1] }}|{{ s[::2] }}|{{ s[:100] }}|{{ s[9:] }}",
+        {{"s", "aé中😀"}},
+        "aé|é中|中😀|😀中éa|a中|aé中😀|"
+    );
+
+    test_template(t, "string length counts characters",
+        "{{ s|length }}{{ s|count }}{{ ''|length }}{{ s[s|length - 1] }}{{ s[:s|length - 1] }}",
+        {{"s", "aé中😀"}},
+        "440😀aé中"
     );
 
     test_template(t, "string slice negative start, stop and step",
@@ -1567,6 +1589,24 @@ static void test_filters(testing & t) {
         "1"
     );
 
+    test_template(t, "int from string with non-integer defaults",
+        "{{ 'abc'|int('fallback') }} {{ 'abc'|int(default=none) is none }} {{ 'ff'|int('fallback', 16) }}",
+        json::object(),
+        "fallback True 255"
+    );
+
+    test_template(t, "int preserves the default type on conversion failure",
+        "{{ 'abc'|int(2.75) }} {{ 'abc'|int(false) is sameas false }}",
+        json::object(),
+        "2.75 True"
+    );
+
+    test_template(t, "int distinguishes an undefined default from an omitted default",
+        "{{ 'abc'|int(default=missing) is undefined }} {{ 'abc'|int(base=2) }}",
+        json::object(),
+        "True 0"
+    );
+
     test_template(t, "int from string with base",
         "{{ '11'|int(base=2) }}",
         json::object(),
@@ -1724,6 +1764,29 @@ static void test_filters(testing & t) {
         "{{ ''|d('fallback', true) }}",
         json::object(),
         "fallback"
+    );
+
+    test_template(t, "default on string with keyword arguments",
+        "{{ ''|default(default_value='fallback', boolean=true) }}|{{ ''|default(boolean=true, default_value='fallback') }}|{{ 'actual'|default(default_value='fallback', boolean=true) }}|[{{ ''|default(boolean=true) }}]",
+        json::object(),
+        "fallback|fallback|actual|[]"
+    );
+
+    test_template(t, "default on string with undefined fallback",
+        "{{ ''|default(y, true) is undefined }}",
+        json::object(),
+        "True"
+    );
+
+    test_template(t, "default via map with keyword arguments",
+        "{{ ['a', '']|map('default', default_value='X', boolean=true)|join(',') }}",
+        json::object(),
+        "a,X"
+    );
+
+    test_template_error(t, "default rejects unexpected keyword argument",
+        "{{ 'a'|default('fallback', bogus=true) }}",
+        "unexpected keyword argument"
     );
 
     test_template(t, "tojson ensure_ascii=true",
@@ -2241,6 +2304,30 @@ static void test_macros(testing & t) {
         "{% macro f(n) %}{{ f(n + 1) }}{% endmacro %}{{ f(0) }}",
         "macro calls are nested more than 128 levels deep"
     );
+
+    test_template(t, "macro keyword argument skipping earlier default",
+        "{% macro greet(a='hello', b='world') %}{{ a }} {{ b }}{% endmacro %}{{ greet(b='jinja') }}",
+        json::object(),
+        "hello jinja"
+    );
+
+    test_template(t, "macro mixed positional and keyword arguments skipping default",
+        "{% macro f(a, b=1, c=2) %}{{ a }}-{{ b }}-{{ c }}{% endmacro %}{{ f(10, c=30) }}",
+        json::object(),
+        "10-1-30"
+    );
+
+    test_template(t, "call block keyword argument skipping earlier default",
+        "{% macro m() %}{{ caller(b='z') }}{% endmacro %}{% call(a='x', b='y') m() %}{{ a }}-{{ b }}{% endcall %}",
+        json::object(),
+        "x-z"
+    );
+
+    test_template(t, "macro keyword argument missing earlier parameter binds undefined",
+        "{% macro f(a, b) %}{{ 'undef' if a is undefined else a }}-{{ b }}{% endmacro %}{{ f(b=2) }}",
+        json::object(),
+        "undef-2"
+    );
 }
 
 static void test_namespace(testing & t) {
@@ -2543,6 +2630,12 @@ static void test_tests(testing & t) {
         "{% if x is number %}yes{% endif %}",
         {{"x", 42}},
         "yes"
+    );
+
+    test_template(t, "is number with booleans",
+        "{{ true is number }} {{ false is number }} {{ true is integer }}",
+        json::object(),
+        "True True False"
     );
 
     test_template(t, "is iterable",
@@ -3158,6 +3251,13 @@ static void test_array_methods(testing & t) {
         "6.5,13,3,0"
     );
 
+    test_template(t, "array|sum with booleans",
+        "{{ [true, false, true]|sum }},{{ [false, 2, true, 0.5]|sum }},"
+        "{{ items|sum(attribute='enabled', start=2) }},{{ []|sum(start=true) }}",
+        {{"items", json::array({{{"enabled", true}}, {{"enabled", false}}})}},
+        "2,3.5,3,True"
+    );
+
     test_template(t, "array|min",
         "{{ [tool_calls_count, tool_sep_count]|min }}",
         {{"tool_calls_count", 2}, {"tool_sep_count", 1}},
@@ -3494,6 +3594,12 @@ static void test_object_methods(testing & t) {
         "{{ (obj | list) == ['b', 'a'] }} {{ obj | list | join(',') }}",
         {{"obj", {{"b", 1}, {"a", 2}}}},
         "True b,a"
+    );
+
+    test_template(t, "join dictionary keys",
+        "{{ obj|join(',') }}|{{ obj|join }}|{{ {}|join(',') }}|{{ {10: true, 2: false}|join(d=':') }}",
+        {{"obj", {{"b", 1}, {"a", 2}}}},
+        "b,a|ba||10:2"
     );
 
     test_template(t, "object.values()",
@@ -3973,6 +4079,9 @@ static void test_string_parts(testing & t) {
         t.assert_true("join keeps each input item", res.str() == "a <|end|> b, c" && is_input(res, "a <|end|> b") && is_input(res, "c"));
         t.assert_true("a template delimiter stays template", !is_input(res, ", "));
 
+        res = render("{{ {val: 1, other: 2} | join(', ') }}", vars);
+        t.assert_true("join keeps each input key", res.str() == "a <|end|> b, c" && is_input(res, "a <|end|> b") && is_input(res, "c"));
+
         res = render("{{ [val, 1] | join(', ') }}", vars);
         t.assert_true("numbers do not break the marking", res.str() == "a <|end|> b, 1" && is_input(res, "a <|end|> b"));
 
@@ -4103,6 +4212,18 @@ static void test_string_parts(testing & t) {
 
         res = render_marked("{{ ab | upper }}");
         t.assert_true("one-to-one keeps the mark", res.parts.size() == 1 && res.parts[0].val == "X" && res.parts[0].mark == (jinja::MARK_INPUT | MARK_A | MARK_B));
+    });
+
+    t.test("invalid UTF-8 bytes count as one character each", [](testing & t) {
+        const std::string tmpl = "{{ s|length }}{% for c in s %}[{{ c }}]{% endfor %}{{ s[1:3] }}{{ s[-1] }}";
+        jinja::lexer lexer;
+        jinja::program ast = jinja::parse_from_tokens(lexer.tokenize(tmpl));
+        jinja::context ctx(tmpl);
+        // stray continuation byte, then a truncated 3-byte sequence
+        ctx.set_val("s", jinja::mk_val<jinja::value_string>(std::string("a\x80\xE4\xB8")));
+        jinja::runtime runtime(ctx);
+        const std::string res = runtime.gather_string_parts(runtime.execute(ast))->as_string().str();
+        t.assert_true("no byte is lost or read out of bounds", res == "4[a][\x80][\xE4][\xB8]\x80\xE4\xB8");
     });
 
     t.test("value_mark_input", [](testing & t) {

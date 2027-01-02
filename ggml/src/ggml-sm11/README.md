@@ -74,3 +74,7 @@ Pager stats (`SM11_PAGER_STATS=1`) print `ahead_ops` and `ahead_hits`.
 - familia `docs/perf/SM11-TUNING.md` — measurements and repair order
 - familia `docs/vvram-ssd/PAGER.md` — mmap weights + device pager (often paired with SM11 on angel)
 - `code-bootstraps-llama.cpp` README — GeForce 8600 GT / FreeBSD kmod pin
+
+## Staging pool and fence batching
+
+Temporary GPU staging allocations share a lazily allocated, reusable VRAM pool (default 16 MiB; smaller if memory is limited). Set `SM11_STAGING_POOL_MIB=0` to disable pooling, or to an integer from 1 to 64. Set `SM11_FENCE_BATCH=0` to restore polling fences on every call.
