@@ -375,6 +375,14 @@ static void test_host_ops() {
         check_vec("host SCALE+bias numerical", (const float *) sc->data, ref.data(), 16, 1e-5f);
     }
 
+    for (auto type : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+        auto * a = ggml_new_tensor_1d(ctx, type, 16);
+        auto * fill = ggml_fill_inplace(ctx, a, -1.5f);
+        check_bool("host FILL", sm11_host_fallback(fill, false, false, false, nullptr, nullptr));
+        check_bool("host FILL value", type == GGML_TYPE_F32 ? static_cast<float *>(a->data)[15] == -1.5f : static_cast<ggml_fp16_t *>(a->data)[15] == ggml_fp32_to_fp16(-1.5f));
+        check_bool("reject device FILL", !sm11_host_fallback(fill, true, false, false, nullptr, nullptr));
+    }
+
     // 4. SIGMOID
     {
         ggml_tensor * a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 16);

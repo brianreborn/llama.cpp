@@ -2539,6 +2539,11 @@ static bool sm11_dispatch_node(sm11_context * sctx, ggml_tensor * node) {
         (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_TANH)) {
         return sm11_dispatch_dev(sctx, node);
     }
+    // FILL overwrites the whole output. Its source only supplies the shape.
+    if (node->op == GGML_OP_FILL) {
+        if (sm11_tensor_on_host(node)) return false;
+        return sm11_dispatch_dev(sctx, node);
+    }
     // Never run SET_ROWS through device staging (alloc + HtoD of full cache views per layer).
     if (node->op == GGML_OP_SET_ROWS) {
         g_fallback_sctx = sctx;

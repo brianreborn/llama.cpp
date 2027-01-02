@@ -303,6 +303,18 @@ bool sm11_host_fallback(ggml_tensor * node, bool dst_dev, bool s0_dev, bool s1_d
         if (!tensor_has_data(node) || in.size() != ggml_nbytes(node)) return false;
         return copy_span(const_cast<uint8_t *>(in.data()), node, dev, dtoh, htod, false);
     };
+    if (node->op == GGML_OP_FILL && !dst_dev && node->data && ggml_is_contiguous(node)) {
+        float value;
+        memcpy(&value, node->op_params, sizeof(value));
+        if (node->type == GGML_TYPE_F32) {
+            std::fill_n(static_cast<float *>(node->data), ggml_nelements(node), value);
+        } else if (node->type == GGML_TYPE_F16) {
+            std::fill_n(static_cast<ggml_fp16_t *>(node->data), ggml_nelements(node), ggml_fp32_to_fp16(value));
+        } else {
+            return false;
+        }
+        return true;
+    }
     if (node->op == GGML_OP_ARANGE && node->type == GGML_TYPE_F32 && ggml_is_contiguous(node)) {
         float start = 0.f, stop = 0.f, step = 1.f;
         memcpy(&start, node->op_params, sizeof(float));
