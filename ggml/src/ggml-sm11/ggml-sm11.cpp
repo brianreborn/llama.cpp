@@ -372,7 +372,6 @@ struct sm11_context {
     bool stage_pool_tried = false;
     std::vector<sm11_stage_block> stage_blocks;
     std::unordered_map<CUdeviceptr, sm11_overflow_block> stage_overflow;
-    bool gpu_pending = true;
 
     static bool fence_batching() {
         static const bool on = [] {
