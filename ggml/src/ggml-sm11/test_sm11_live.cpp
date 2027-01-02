@@ -319,7 +319,7 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "FAIL cuModuleLoadDataEx combined PTX (%s + extra + fattn + kquant) -> %d\n", ptx_path, load_result);
         if (jit_error_log[0]) fprintf(stderr, "JIT error log:\n%s\n", jit_error_log.data());
         else fprintf(stderr, "JIT error log: (driver returned no log)\n");
-        fprintf(stderr, "SUMMARY: 0/31 PASS, 1 FAIL\n");
+        fprintf(stderr, "SUMMARY: 0/32 PASS, 1 FAIL\n");
         return 1;
     }
     printf("Loaded combined PTX module %s + extra + fattn + kquant (%zu bytes)\n", ptx_path, ptx.size());
@@ -569,6 +569,19 @@ int main(int argc, char ** argv) {
         for (unsigned i = 0; i < N; ++i) ref[i] = 1.0f / (1.0f + std::exp(-a[i]));
         fails += check_vec("sm11_sigmoid_f32", out, ref, 1e-5f);
         ++total;
+
+        std::vector<float> sp(N);
+        for (unsigned i = 0; i < N; ++i) {
+            sp[i] = i == 0 ? 100.f : i == 1 ? -100.f : (int(i % 65) - 32) * 0.5f;
+            ref[i] = (float) std::log1p(std::exp((double) sp[i]));
+        }
+        CK(p_cuMemcpyHtoD(da, sp.data(), N * 4));
+        CK(p_cuModuleGetFunction(&fn, mod, "sm11_softplus_f32"));
+        { void * args[] = { &dout, &da, &n }; CK(p_cuLaunchKernel(fn, 1, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr)); }
+        CK(p_cuMemcpyDtoH(out.data(), dout, N * 4));
+        fails += check_vec("sm11_softplus_f32", out, ref, 1e-5f);
+        ++total;
+        CK(p_cuMemcpyHtoD(da, a.data(), N * 4));
 
         // 19. sm11_ssm_conv_f32 (nc=4, nr=8, nt=3, ns=2 => ncs=6)
         {
@@ -868,7 +881,7 @@ int main(int argc, char ** argv) {
     CK(p_cuMemFree(da));
     CK(p_cuMemFree(db));
     CK(p_cuMemFree(dout));
-    const int expected_checks = 31;
+    const int expected_checks = 32;
     if (g_checks_run != expected_checks || total != expected_checks) {
         fprintf(stderr, "FAIL expected %d checks, but ran %d (recorded %d)\n", expected_checks, g_checks_run, total);
         ++fails;

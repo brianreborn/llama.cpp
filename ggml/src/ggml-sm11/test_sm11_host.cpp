@@ -375,6 +375,14 @@ static void test_host_ops() {
         check_vec("host SCALE+bias numerical", (const float *) sc->data, ref.data(), 16, 1e-5f);
     }
 
+    for (auto type : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+        auto * a = ggml_new_tensor_1d(ctx, type, 16);
+        auto * fill = ggml_fill_inplace(ctx, a, -1.5f);
+        check_bool("host FILL", sm11_host_fallback(fill, false, false, false, nullptr, nullptr));
+        check_bool("host FILL value", type == GGML_TYPE_F32 ? static_cast<float *>(a->data)[15] == -1.5f : static_cast<ggml_fp16_t *>(a->data)[15] == ggml_fp32_to_fp16(-1.5f));
+        check_bool("reject device FILL", !sm11_host_fallback(fill, true, false, false, nullptr, nullptr));
+    }
+
     // 4. SIGMOID
     {
         ggml_tensor * a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 16);
@@ -387,6 +395,15 @@ static void test_host_ops() {
         ggml_tensor * sig = ggml_sigmoid(ctx, a);
         check_bool("host SIGMOID returns true", sm11_host_fallback(sig, false, false, false, nullptr, nullptr));
         check_vec("host SIGMOID numerical", (const float *) sig->data, ref.data(), 16, 1e-5f);
+
+        ggml_tensor * soft = ggml_softplus(ctx, a);
+        check_bool("supports_op: SOFTPLUS", sm11_supports_op_layout(soft));
+        for (int i = 0; i < 16; ++i) {
+            ad[i] = (i - 8) * 16.0f;
+            ref[i] = (float) std::log1p(std::exp((double) ad[i]));
+        }
+        check_bool("host SOFTPLUS", sm11_host_fallback(soft, false, false, false, nullptr, nullptr));
+        check_vec("host SOFTPLUS numerical", (const float *) soft->data, ref.data(), 16, 1e-5f);
     }
 
     // 5. Strided CONT / CPY (layout/stride math via gather_f32 & scatter_f32)

@@ -187,6 +187,7 @@ struct sm11_kernels {
     CUfunction mul_mat_q4_0   = nullptr;
     CUfunction mul_mat_q8_0   = nullptr;
     CUfunction sub_f32        = nullptr;
+    CUfunction softplus_f32   = nullptr;
     CUfunction sigmoid_f32    = nullptr;
     CUfunction ssm_conv_f32   = nullptr;
     CUfunction soft_max_mask_f32 = nullptr;
@@ -290,6 +291,10 @@ struct sm11_context {
         SM11_KERN(mul_mat_q4_0, "sm11_mul_mat_q4_0");
         SM11_KERN(mul_mat_q8_0, "sm11_mul_mat_q8_0");
         SM11_KERN(sub_f32,      "sm11_sub_f32");
+        // Older PTX bundles can still use the host fallback.
+        if (cu.cuModuleGetFunction(&k.softplus_f32, mod, "sm11_softplus_f32") != CUDA_SUCCESS) {
+            k.softplus_f32 = nullptr;
+        }
         SM11_KERN(sigmoid_f32,  "sm11_sigmoid_f32");
         SM11_KERN(ssm_conv_f32, "sm11_ssm_conv_f32");
         SM11_KERN(soft_max_mask_f32, "sm11_soft_max_mask_f32");
@@ -1416,7 +1421,7 @@ extern "C" bool sm11_supports_op_layout(const struct ggml_tensor * op) {
             auto uop = ggml_get_unary_op(op);
             return uop == GGML_UNARY_OP_SILU || uop == GGML_UNARY_OP_GELU ||
                    uop == GGML_UNARY_OP_RELU || uop == GGML_UNARY_OP_SIGMOID ||
-                   uop == GGML_UNARY_OP_TANH;
+                   uop == GGML_UNARY_OP_SOFTPLUS || uop == GGML_UNARY_OP_TANH;
         }
         case GGML_OP_RMS_NORM:
         case GGML_OP_NORM:
@@ -2247,6 +2252,7 @@ struct sm11_prof_slot {
     long long host_ops = 0;
 };
 static sm11_prof_slot g_sm11_prof[GGML_OP_COUNT];
+static sm11_prof_slot g_sm11_unary[GGML_UNARY_OP_COUNT];
 static long long g_sm11_prof_graphs = 0;
 static double g_sm11_prof_total = 0;
 static double g_sm11_prof_outside = 0;
@@ -2531,6 +2537,11 @@ static bool sm11_dispatch_node(sm11_context * sctx, ggml_tensor * node) {
         node->op == GGML_OP_TRANSPOSE ||
         (node->op == GGML_OP_CPY && node->src[0] && node->src[0]->type != node->type) ||
         (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_TANH)) {
+        return sm11_dispatch_dev(sctx, node);
+    }
+    // FILL overwrites the whole output. Its source only supplies the shape.
+    if (node->op == GGML_OP_FILL) {
+        if (sm11_tensor_on_host(node)) return false;
         return sm11_dispatch_dev(sctx, node);
     }
     // Never run SET_ROWS through device staging (alloc + HtoD of full cache views per layer).
@@ -3019,9 +3030,10 @@ static bool sm11_dispatch_dev(sm11_context * sctx, ggml_tensor * node) {
             if (uop == GGML_UNARY_OP_TANH) return sm11_tanh_f32(sctx, node);
             CUfunction fn = (uop == GGML_UNARY_OP_SILU) ? sctx->k.silu_f32 :
                             (uop == GGML_UNARY_OP_GELU) ? sctx->k.gelu_f32 :
+                            (uop == GGML_UNARY_OP_SOFTPLUS) ? sctx->k.softplus_f32 :
                             (uop == GGML_UNARY_OP_SIGMOID) ? sctx->k.sigmoid_f32 :
                                                           sctx->k.relu_f32;
-            return sctx->launch(fn, gx, 1, 256, args);
+            return fn && sctx->launch(fn, gx, 1, 256, args);
         }
         case GGML_OP_RMS_NORM:
         case GGML_OP_NORM: {
@@ -3719,6 +3731,12 @@ static void sm11_profile_dump() {
         fprintf(stderr, "ggml-sm11 profile %-14s n=%lld host=%lld ms=%.1f\n",
                 ggml_op_name((enum ggml_op) op), s.n, s.host_ops, s.ms);
     }
+    for (int op = 0; op < GGML_UNARY_OP_COUNT; ++op) {
+        const auto & s = g_sm11_unary[op];
+        if (!s.n) continue;
+        fprintf(stderr, "ggml-sm11 unary %-14s n=%lld host=%lld ms=%.1f\n",
+                ggml_unary_op_name((enum ggml_unary_op) op), s.n, s.host_ops, s.ms);
+    }
     for (const auto & b : g_sm11_mm) {
         fprintf(stderr,
                 "ggml-sm11 mmprof %-48s n=%lld tiles=%lld tile_rows=%u stage_mib=%.1f setup=%.1f stage=%.1f dequant=%.1f kernel=%.1f out=%.1f\n",
@@ -3774,6 +3792,12 @@ static enum ggml_status sm11_backend_graph_compute(ggml_backend_t backend, ggml_
             s.ms += dt;
             s.n += 1;
             if (host_op) s.host_ops += 1;
+            if (node->op == GGML_OP_UNARY) {
+                auto & u = g_sm11_unary[ggml_get_unary_op(node)];
+                u.ms += dt;
+                ++u.n;
+                if (host_op) ++u.host_ops;
+            }
             g_sm11_prof_total += dt;
         };
         if (sm11_dispatch_node(sctx, node)) {

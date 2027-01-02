@@ -76,6 +76,49 @@ DONE:
     exit;
 }
 
+.visible .entry sm11_softplus_f32(
+    .param .u64 pdst,
+    .param .u64 psrc,
+    .param .u32 pn)
+{
+    .reg .u32 %r<8>;
+    .reg .u64 %rd<6>;
+    .reg .f32 %f<5>;
+    .reg .pred %p<2>;
+    ld.param.u64 %rd1, [pdst];
+    ld.param.u64 %rd2, [psrc];
+    ld.param.u32 %r1, [pn];
+    mov.u32 %r2, %ctaid.x;
+    mov.u32 %r3, %ntid.x;
+    mov.u32 %r4, %tid.x;
+    mad.lo.u32 %r5, %r2, %r3, %r4;
+    mov.u32 %r6, %nctaid.x;
+    mul.lo.u32 %r6, %r6, %r3;
+SPLOOP:
+    setp.ge.u32 %p1, %r5, %r1;
+    @%p1 bra DONE;
+    mul.wide.u32 %rd3, %r5, 4;
+    add.u64 %rd4, %rd2, %rd3;
+    add.u64 %rd5, %rd1, %rd3;
+    ld.global.f32 %f1, [%rd4];
+    // max(x, 0) + log(1 + exp(-abs(x))) avoids overflow.
+    abs.f32 %f2, %f1;
+    mul.f32 %f2, %f2, 0fBFB8AA3B;
+    ex2.approx.f32 %f3, %f2;
+    add.f32 %f4, %f3, 0f3F800000;
+    lg2.approx.f32 %f4, %f4;
+    mul.f32 %f4, %f4, 0f3F317218;
+    setp.lt.f32 %p1, %f3, 0f38000000;
+    @%p1 mov.f32 %f4, %f3;
+    max.f32 %f2, %f1, 0f00000000;
+    add.f32 %f4, %f2, %f4;
+    st.global.f32 [%rd5], %f4;
+    add.u32 %r5, %r5, %r6;
+    bra SPLOOP;
+DONE:
+    exit;
+}
+
 .visible .entry sm11_ssm_conv_f32(
     .param .u64 pdst,
     .param .u64 psx,
